@@ -1,0 +1,30 @@
+# Example: run the published llm-fixture image on an internal network.
+#
+# Usage (from this examples/ directory, so ./two-turn.json resolves to
+# examples/two-turn.json):
+#   docker compose -f compose.yaml up
+#
+# Add your test client as another service on the same internal network
+# (test-lan) and point it at http://llm-fixture:8080/v1 (OpenAI) or
+# http://llm-fixture:8080 (Hans Anthropic); poll GET /readyz with a finite
+# deadline after start. The fixture has NO authentication — never expose
+# it publicly, and publish no host ports for it (there is no ports: key).
+# Synthetic data only; no real providers or credentials.
+#
+# The image reference below carries a placeholder digest that is replaced
+# with the real digest after the first release. Do not use as-is.
+services:
+  llm-fixture:
+    image: ghcr.io/all-the-rest/llm-fixture:v0.1.0@sha256:<DIGEST_TO_BE_FILLED_AFTER_FIRST_RELEASE>
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    user: "65532:65532"
+    volumes:
+      # Relative to this compose file's directory (examples/).
+      - ./two-turn.json:/fixture/scenario.json:ro
+    networks: [test-lan]
+
+networks:
+  test-lan:
+    internal: true

@@ -31,7 +31,7 @@ The next request in this example must contain the scripted tool result at messag
 
 Bind only to loopback on the host. This local CLI defaults to loopback; the container explicitly binds 0.0.0.0:8080 inside its isolated Docker network. **Do not expose it on a public interface.** The fixture intentionally performs no authentication; dummy authorization is ignored. Use only synthetic inputs and fixtures.
 
-For CI, put the fixture and the test harness on a dedicated internal Docker network, disable Internet access for the harness as well, and do not publish model or control ports. For example, a Compose service:
+For CI, put the fixture and the test harness on a dedicated internal Docker network, disable Internet access for the harness as well, and do not publish model or control ports. For CI the pinned published image is preferred over a local build: pin by version tag AND digest, never `latest` (see Published image below; `examples/compose.yaml` is a complete Compose example using the published image). The following local-build Compose service shows the same service shape:
 
     services:
       llm-fixture:
@@ -49,7 +49,21 @@ For CI, put the fixture and the test harness on a dedicated internal Docker netw
       test-lan:
         internal: true
 
-Poll GET /readyz from the client with a finite deadline after container start. The scratch image has no shell or curl; don't configure a shell-based in-container healthcheck. The Dockerfile pins the Go builder version and uses a static nonroot binary; production/reproducibility-sensitive CI should pin the eventual fixture image by commit/version and digest. Build-time downloads are separate from isolated test runtime. No image publishing is part of this initial implementation.
+Poll GET /readyz from the client with a finite deadline after container start. The scratch image has no shell or curl; don't configure a shell-based in-container healthcheck. The Dockerfile pins the Go builder version and uses a static nonroot binary; production/reproducibility-sensitive CI should pin the published fixture image by version tag AND digest, never `latest` (see Published image below). Build-time downloads are separate from isolated test runtime.
+
+### Published image
+
+Published image: `ghcr.io/all-the-rest/llm-fixture`, for platforms `linux/amd64` and `linux/arm64`. It has the same security framing as the local build: the fixture has NO authentication and is a test server only, runs nonroot (65532), with a read-only rootfs, `cap_drop: [ALL]`, `no-new-privileges`, on an internal network with NO published/host port, synthetic data only, and no real providers, credentials, inference, or outgoing provider HTTP calls. Never expose it publicly. A complete Compose example using the published image is in `examples/compose.yaml`; put the test client on the same internal network, with base URL `http://llm-fixture:8080/v1` (OpenAI) or `http://llm-fixture:8080` (Hans Anthropic), and poll `/readyz`.
+
+<!-- Placeholder digest below: replaced with the real digest after the first release. Do not use as-is. -->
+
+    docker pull ghcr.io/all-the-rest/llm-fixture:v0.1.0@sha256:<DIGEST_TO_BE_FILLED_AFTER_FIRST_RELEASE>
+
+This placeholder line is replaced with the real digest after the first release; until then it is not a pullable reference. For CI, pin the published image by version tag AND digest, never `latest`.
+
+Release process: `.github/workflows/release.yml` runs only on a push of a semver tag (`v*.*.*`) or by manual `workflow_dispatch` with a required `version` input (strict `vMAJOR.MINOR.POINT`; manual runs must be from `main` only and fail otherwise). Publishing is gated on the existing container smoke CI: the release workflow reuses `.github/workflows/container-smoke.yml` via `workflow_call`, and the publish job needs both version resolution and that smoke test to pass. The publish job's token has `packages: write` only (plus `contents: read`); OCI metadata labels (source/revision/version) come from `docker/metadata-action`, and no fake license label is added. Tags are immutable — the full semver tag and the `sha-<full commit>` tag — and the workflow refuses to overwrite either if it already exists (bump the version instead); `latest` is never pushed. The multiarch image is published with provenance and SBOM attestations. A post-publish verification job on a fresh runner (contents: read only, no login) proves anonymous pull by digest and by version tag, checks the manifest contains both `linux/amd64` and `linux/arm64`, and runs the internal-network synthetic HTTP smokes against the published image BY DIGEST.
+
+One-time manual step: a GHCR package defaults to private when first created, and its visibility can only be changed by an organization/package admin in the web UI PACKAGE settings (there is no API for this); this persists for later releases. The post-publish verification job's anonymous-pull proof fails until the package is made public — that is intended; after making it public, use "Re-run failed jobs" (not re-run all, which the immutability guard blocks) to re-verify.
 
 ## Scenario version 1
 

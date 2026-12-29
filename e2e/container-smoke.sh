@@ -1,17 +1,34 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# The only external pull is the already selected Go builder from the
-# project's Dockerfile. Capture its actual immutable registry digest and
-# runtime image ID; the client uses that exact ID with --pull=never.
+# Published-image mode: when FIXTURE_IMAGE is set it must be pinned by
+# digest; pull it and skip the local build. Otherwise build locally.
+if [[ -n "${FIXTURE_IMAGE:-}" ]]; then
+  if ! [[ "$FIXTURE_IMAGE" =~ @sha256:[0-9a-f]{64}$ ]]; then
+    echo "error: FIXTURE_IMAGE must be pinned by digest (@sha256:<64 hex lowercase>): $FIXTURE_IMAGE" >&2
+    exit 1
+  fi
+fi
+
+# The only other external pull is the already selected Go builder from the
+# project's Dockerfile (also needed as the smoke-test runner below).
+# Capture its actual immutable registry digest and runtime image ID; the
+# client uses that exact ID with --pull=never.
 builder_tag=golang:1.25.5-alpine
 docker pull "$builder_tag"
 builder_digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$builder_tag")
 builder_id=$(docker image inspect --format '{{.Id}}' "$builder_tag")
 [[ "$builder_digest" =~ @sha256:[0-9a-f]{64}$ && "$builder_id" =~ ^sha256:[0-9a-f]{64}$ ]]
 printf 'Go builder resolved to %s (%s)\n' "$builder_digest" "$builder_id"
-docker build --network=none --pull=false -t fixture-smoke:local .
-fixture_id=$(docker image inspect --format '{{.Id}}' fixture-smoke:local)
+
+if [[ -n "${FIXTURE_IMAGE:-}" ]]; then
+  docker pull "$FIXTURE_IMAGE"
+  fixture_id=$(docker image inspect --format '{{.Id}}' "$FIXTURE_IMAGE")
+  printf 'Published fixture resolved to %s (%s)\n' "$FIXTURE_IMAGE" "$fixture_id"
+else
+  docker build --network=none --pull=false -t fixture-smoke:local .
+  fixture_id=$(docker image inspect --format '{{.Id}}' fixture-smoke:local)
+fi
 [[ "$fixture_id" =~ ^sha256:[0-9a-f]{64}$ ]]
 test "$(docker image inspect --format '{{.Config.User}}' "$fixture_id")" = 65532:65532
 
