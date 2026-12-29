@@ -414,7 +414,7 @@ func (s *service) anthropic(w http.ResponseWriter, r *http.Request) {
 		idx++
 		return true
 	}
-	if len(rr.Reasoning) > 0 && !block(obj{"type": "thinking", "thinking": ""}, rr.Reasoning, "thinking_delta", "thinking", obj{"type": "signature_delta", "signature": "fixture"}) {
+	if len(rr.Reasoning) > 0 && !block(obj{"type": "thinking", "thinking": "", "signature": ""}, rr.Reasoning, "thinking_delta", "thinking", obj{"type": "signature_delta", "signature": "fixture"}) {
 		return
 	}
 	if len(rr.Text) > 0 && !block(obj{"type": "text", "text": ""}, rr.Text, "text_delta", "text", nil) {
@@ -561,7 +561,7 @@ func (s *service) responses(w http.ResponseWriter, r *http.Request) {
 		}
 		incomplete = obj{"reason": reason}
 	}
-	response := obj{"id": id, "object": "response", "created_at": 0, "status": status, "model": s.state.scenario.Model, "output": items, "previous_response_id": req["previous_response_id"], "incomplete_details": incomplete, "error": nil, "usage": obj{"input_tokens": input, "input_tokens_details": obj{"cached_tokens": 0}, "output_tokens": output, "output_tokens_details": obj{"reasoning_tokens": 0}, "total_tokens": input + output}}
+	response := obj{"id": id, "object": "response", "created_at": 0, "status": status, "model": s.state.scenario.Model, "output": items, "parallel_tool_calls": true, "tool_choice": "auto", "tools": []any{}, "previous_response_id": req["previous_response_id"], "incomplete_details": incomplete, "error": nil, "usage": obj{"input_tokens": input, "input_tokens_details": obj{"cached_tokens": 0}, "output_tokens": output, "output_tokens_details": obj{"reasoning_tokens": 0}, "total_tokens": input + output}}
 	store := req["store"] != false && status == "completed"
 	if !stream {
 		w.Header().Set("Content-Type", "application/json")

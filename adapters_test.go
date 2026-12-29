@@ -48,6 +48,35 @@ func TestAnthropicWire(t *testing.T) {
 		t.Fatal(w.Code, w.Body.String())
 	}
 }
+func TestAnthropicThinkingStreamSignature(t *testing.T) {
+	s := fixture(Reply{Reasoning: []string{"think"}})
+	s.Steps = []Step{{API: "anthropic", Name: "reason", Match: map[string]json.RawMessage{"/messages/0/content": want("hello")}, Reply: Reply{Reasoning: []string{"think"}, Text: []string{"answer"}}}}
+	w := call(t, handler(s), "/v1/messages", "{\"model\":\"fixture\",\"max_tokens\":100,\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}]}")
+	if w.Code != 200 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	found := false
+	for _, line := range strings.Split(w.Body.String(), "\n") {
+		if !strings.HasPrefix(line, "data: ") || !strings.Contains(line, "\"content_block_start\"") {
+			continue
+		}
+		var frame struct {
+			ContentBlock map[string]any `json:"content_block"`
+		}
+		if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &frame); err != nil {
+			t.Fatal(err, line)
+		}
+		if frame.ContentBlock["type"] == "thinking" {
+			if sig, ok := frame.ContentBlock["signature"].(string); !ok || sig != "" {
+				t.Fatal("thinking block start must include empty signature", line)
+			}
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("missing thinking content_block_start", w.Body.String())
+	}
+}
 func TestResponsesContinuation(t *testing.T) {
 	s := fixture(Reply{})
 	s.Steps = []Step{
@@ -62,6 +91,11 @@ func TestResponsesContinuation(t *testing.T) {
 	first := call(t, h, "/v1/responses", "{\"model\":\"fixture\",\"input\":\"hello\"}")
 	if first.Code != 200 || !strings.Contains(first.Body.String(), "\"id\":\"resp_fixture_1\"") || !strings.Contains(first.Body.String(), "\"text\":\"ab\"") {
 		t.Fatal(first.Code, first.Body.String())
+	}
+	for _, key := range []string{"\"parallel_tool_calls\":true", "\"tool_choice\":\"auto\"", "\"tools\":[]"} {
+		if !strings.Contains(first.Body.String(), key) {
+			t.Fatal(key, first.Body.String())
+		}
 	}
 	result := call(t, h, "/v1/responses", next)
 	for _, key := range []string{"event: response.created", "event: response.output_item.added", "event: response.function_call_arguments.delta", "\"call_id\":\"call_fixture\"", "event: response.completed"} {
