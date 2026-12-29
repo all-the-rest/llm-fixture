@@ -4,6 +4,7 @@ on:
     branches: [main, astra/initial-chat-fixture]
   push:
     branches: [main]
+  workflow_call:
 permissions:
   contents: read
 
