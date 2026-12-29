@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "model": "fixture",
+  "steps": [
+    {
+      "name": "ask-for-tool",
+      "match": {
+        "/messages/0/role": "user",
+        "/messages/0/content": "Check the weather"
+      },
+      "reply": {
+        "text": ["Let me check."],
+        "tools": [{"id":"call_weather", "name":"lookup", "args":["{\"city\":", "\"Linz\"}"]}],
+        "usage": {"prompt":10, "completion":8}
+      }
+    },
+    {
+      "name": "use-tool-result",
+      "match": {
+        "/messages/2/role": "tool",
+        "/messages/2/tool_call_id": "call_weather",
+        "/messages/2/content": "Cloudy"
+      },
+      "reply": {
+        "text": ["It is ", "cloudy."],
+        "usage": {"prompt":22, "completion":4}
+      }
+    }
+  ]
+}

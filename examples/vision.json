@@ -1,0 +1,15 @@
+{
+  "version":1,
+  "model":"fixture",
+  "capabilities":{"imageInput":true,"tools":false,"streaming":true},
+  "steps":[
+    {
+      "name":"image-metadata",
+      "match": {
+        "/messages/0/content/0/type":"text",
+        "/messages/0/content/1/type":"image_url"
+      },
+      "reply":{"text":["Scripted image response (not visual analysis)."]}
+    }
+  ]
+}
