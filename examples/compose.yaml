@@ -11,11 +11,10 @@
 # it publicly, and publish no host ports for it (there is no ports: key).
 # Synthetic data only; no real providers or credentials.
 #
-# The image reference below carries a placeholder digest that is replaced
-# with the real digest after the first release. Do not use as-is.
+# Pinned by version tag AND digest (v0.1.0); never use latest.
 services:
   llm-fixture:
-    image: ghcr.io/all-the-rest/llm-fixture:v0.1.0@sha256:<DIGEST_TO_BE_FILLED_AFTER_FIRST_RELEASE>
+    image: ghcr.io/all-the-rest/llm-fixture:v0.1.0@sha256:a5314b970658b90c84c477268ed421920ac2a8ca8ef56c9149a2e5458a3b4b69
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
