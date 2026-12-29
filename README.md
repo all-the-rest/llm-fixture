@@ -101,13 +101,24 @@ Image inputs accept Chat Completions message content arrays using text and image
 
 One process/container = one scenario execution. Concurrent caller allocation is mutex-protected but ordering follows actual arrival; for reproducible parallel tests start a separate instance/port per worker and use separate synthetic scenario files. No runtime reset API; to reset, restart the instance. Observability is aggregate counts only, not a log of potentially sensitive message bodies. The scenario and individual request bodies have a 1 MiB maximum each, at most 1,024 steps and 128 chunks per reply, 16 simultaneous completion calls, bounded request time, header size, and delay. The fixture has no persistent storage. Mount synthetic files read-only, run nonroot and use an internal network; the caller must explicitly configure its provider Base URL and prevent fallback to real providers.
 
+## Additional wire adapters
+
+Use the optional step api selector ("chat", "responses", or "anthropic") to restrict a scripted response to one protocol, keeping JSON Pointers on that API's actual request shape. Without it any enabled generation API can consume a matching step. Embeddings are independent of generation steps.
+
+- POST /v1/messages: Anthropic Messages supports JSON and named SSE events: message_start, content blocks for text, thinking and tool_use, per-block argument deltas, message_delta, and message_stop. Uses the Anthropic error envelope and stop reasons. Test tool results via tool_result content blocks and synthetic image inputs via image source metadata. No actual provider calls or model-specific signatures.
+- POST /v1/responses: supports string input or arrays of message/function-call input items, text, synthetic reasoning summary, function calls and argument deltas, usage, and named SSE completion/incomplete events. previous_response_id is accepted only if the corresponding ID has been seen completing in this instance and store was not false. IDs are deterministic, scoped to this process (optionally set top-level instance to a distinct worker name, at most 32 ASCII alphanumeric, dash or underscore characters), and history is bounded by the maximum scenario length; the fixture remembers completed IDs, not user data or actual conversational history. Assert previous_response_id and any appended input using scenario JSON Pointer matches. Responses GET/delete, conversation objects, background execution and WebSockets are not supported. An actual model process would reconstruct conversation history; this fixture intentionally only validates wire semantics.
+- POST /v1/embeddings: string or up to 64 strings, returns deterministic float arrays derived from SHA-256 of input and dimension block index. Startup capabilities.embeddingDimensions defaults to 8, max 1024; a request may select dimensions at most the configured value. Inputs are never retained. Synthetic usage is zero. This is a repeatable vector fixture, not a semantic embedding model; do not benchmark relevance or retrieval quality with it. Token arrays and base64 encoding are unsupported.
+
+All these endpoints are enabled by default. Set capabilities.chatCompletions, capabilities.responses, capabilities.anthropic or capabilities.embeddings to false to reject requests to the associated API. Global streaming, tools and imageInput settings also constrain generation endpoints.
+
 ## Protocol scope
 
 Implemented:
 - GET /readyz, /v1/models, /_fixture/state, /_fixture/capabilities
 - POST /v1/chat/completions JSON and SSE (one assistant choice); real wire text/reasoning and fragmented tool arguments, usage, synthetic HTTP errors and truncated streams.
 - Cancellation of request delays or held SSE streams via HTTP request context.
+- Anthropic Messages and Responses subsets described above, and deterministic embeddings.
 
-Not implemented: /v1/responses or its WebSocket transport, Anthropic Messages, real image understanding, embeddings, files, authentication, rate limiting beyond fixture concurrency limits, arbitrary malformed byte streams, provider-specific reasoning semantics, or general OpenAI conformance. Further protocol adapters can share matcher/state once tested against actual consumer needs.
+Not implemented: Responses WebSocket transport, full Responses persistence, actual reasoning or image understanding, semantic embeddings, files, authentication, rate limiting beyond fixture concurrency limits, arbitrary malformed byte streams, provider-specific reasoning semantics, or general OpenAI conformance. Further protocol adapters can share matcher/state once tested against actual consumer needs.
 
 Inspired by OpenCode v1.3.15 TestLLMServer and its scripted request/response matching, not copied from it. Existing Hans provider unit fakes and OpenChat FakeBackend remain useful; this utility adds a real HTTP boundary for cross-project integration tests.

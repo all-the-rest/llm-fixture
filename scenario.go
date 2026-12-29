@@ -18,21 +18,35 @@ const maxBody = 1 << 20
 type Scenario struct {
 	Version      int
 	Model        string
+	Instance     string
 	Steps        []Step
 	Capabilities Capabilities
 }
 type Capabilities struct {
-	Streaming  *bool
-	Tools      *bool
-	ImageInput *bool
+	Streaming           *bool
+	Tools               *bool
+	ImageInput          *bool
+	ChatCompletions     *bool
+	Responses           *bool
+	Anthropic           *bool
+	Embeddings          *bool
+	EmbeddingDimensions int
 }
 
 func enabled(b *bool) bool { return b == nil || *b }
-func (c Capabilities) snapshot() map[string]bool {
-	return map[string]bool{"streaming": enabled(c.Streaming), "tools": enabled(c.Tools), "imageInput": enabled(c.ImageInput)}
+func (c Capabilities) snapshot() map[string]any {
+	return map[string]any{"streaming": enabled(c.Streaming), "tools": enabled(c.Tools), "imageInput": enabled(c.ImageInput), "chatCompletions": enabled(c.ChatCompletions), "responses": enabled(c.Responses), "anthropic": enabled(c.Anthropic), "embeddings": enabled(c.Embeddings), "embeddingDimensions": c.dimensions()}
+}
+
+func (c Capabilities) dimensions() int {
+	if c.EmbeddingDimensions == 0 {
+		return 8
+	}
+	return c.EmbeddingDimensions
 }
 
 type Step struct {
+	API   string
 	Name  string
 	Match map[string]json.RawMessage
 	Reply Reply
@@ -83,9 +97,26 @@ func loadScenario(filename string) (Scenario, error) {
 	}
 	return s, s.validate()
 }
+func (s Scenario) namespace() string {
+	if s.Instance == "" {
+		return "fixture"
+	}
+	return s.Instance
+}
 func (s Scenario) validate() error {
+	if len(s.Instance) > 32 {
+		return errors.New("instance must be at most 32 alphanumeric, dash or underscore characters")
+	}
+	for _, r := range s.Instance {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_') {
+			return errors.New("invalid instance characters")
+		}
+	}
 	if s.Version != 1 || s.Model == "" || len(s.Model) > 128 || len(s.Steps) == 0 || len(s.Steps) > 1024 {
 		return errors.New("version 1, nonempty model (max 128 bytes), and 1–1024 steps required")
+	}
+	if s.Capabilities.EmbeddingDimensions < 0 || s.Capabilities.EmbeddingDimensions > 1024 {
+		return errors.New("embedding dimensions must be 1–1024 or omitted")
 	}
 	names := map[string]bool{}
 	for _, step := range s.Steps {
@@ -93,6 +124,14 @@ func (s Scenario) validate() error {
 			return errors.New("unique step names and nonempty match required")
 		}
 		names[step.Name] = true
+		switch step.API {
+		case "", "chat", "responses", "anthropic":
+		default:
+			return fmt.Errorf("unknown API in step %q", step.Name)
+		}
+		if (step.API == "chat" && !enabled(s.Capabilities.ChatCompletions)) || (step.API == "responses" && !enabled(s.Capabilities.Responses)) || (step.API == "anthropic" && !enabled(s.Capabilities.Anthropic)) {
+			return fmt.Errorf("API disabled in step %q", step.Name)
+		}
 		for p := range step.Match {
 			if !strings.HasPrefix(p, "/") || len(p) > 1024 {
 				return fmt.Errorf("invalid match pointer in step %q", step.Name)
@@ -187,13 +226,14 @@ func decode(data []byte) (any, error) {
 }
 
 type state struct {
-	mu       sync.Mutex
-	scenario Scenario
-	next     int
-	misses   int
+	mu        sync.Mutex
+	scenario  Scenario
+	next      int
+	misses    int
+	completed map[string]bool
 }
 
-func (s *state) take(req map[string]any, streaming bool) (Step, int, bool) {
+func (s *state) take(req map[string]any, streaming bool, api string) (Step, int, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	i := s.next
@@ -202,7 +242,7 @@ func (s *state) take(req map[string]any, streaming bool) (Step, int, bool) {
 		return Step{}, i, false
 	}
 	step := s.scenario.Steps[i]
-	if step.Reply.Fault != "" && !streaming {
+	if (step.API != "" && step.API != api) || (step.Reply.Fault != "" && !streaming) {
 		s.noteMiss()
 		return Step{}, i, false
 	}
@@ -227,3 +267,15 @@ func (s *state) snapshot() map[string]any {
 	defer s.mu.Unlock()
 	return map[string]any{"consumed": s.next, "remaining": len(s.scenario.Steps) - s.next, "mismatches": s.misses}
 }
+
+func (s *state) hasResponse(id string) bool { s.mu.Lock(); defer s.mu.Unlock(); return s.completed[id] }
+func (s *state) completeResponse(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.completed == nil {
+		s.completed = map[string]bool{}
+	}
+	s.completed[id] = true
+}
+
+func (s *state) forgetResponse(id string) { s.mu.Lock(); defer s.mu.Unlock(); delete(s.completed, id) }

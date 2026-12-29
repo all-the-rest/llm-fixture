@@ -26,6 +26,9 @@ func handler(s Scenario) http.Handler {
 		writeJSON(w, 200, map[string]any{"object": "list", "data": []any{map[string]any{"id": s.Model, "object": "model", "created": 0, "owned_by": "fixture"}}})
 	})
 	mux.HandleFunc("POST /v1/chat/completions", srv.chat)
+	mux.HandleFunc("POST /v1/responses", srv.responses)
+	mux.HandleFunc("POST /v1/messages", srv.anthropic)
+	mux.HandleFunc("POST /v1/embeddings", srv.embeddings)
 	return mux
 }
 func writeJSON(w http.ResponseWriter, status int, value any) {
@@ -50,6 +53,10 @@ func pause(ctx context.Context, d int) bool {
 	}
 }
 func (s *service) chat(w http.ResponseWriter, r *http.Request) {
+	if !enabled(s.state.scenario.Capabilities.ChatCompletions) {
+		fail(w, 400, "api_disabled", "chat completions disabled")
+		return
+	}
 	select {
 	case s.slots <- struct{}{}:
 		defer func() { <-s.slots }()
@@ -97,7 +104,7 @@ func (s *service) chat(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	step, n, ok := s.state.take(req, stream)
+	step, n, ok := s.state.take(req, stream, "chat")
 	if !ok {
 		fail(w, 409, "scenario_mismatch", fmt.Sprintf("request did not match step %d", n+1))
 		return
