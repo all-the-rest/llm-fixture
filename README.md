@@ -9,7 +9,7 @@ Requires Go 1.25 or Docker. From the repository:
     go test ./...
     go run . -scenario examples/two-turn.json
 
-Point the real client/provider at http://127.0.0.1:8080/v1, use model fixture and a dummy API key (e.g. fixture-only). In another terminal:
+Use model fixture and a dummy API key (e.g. fixture-only). For Hans, set the OpenAI Chat Completions provider base URL to http://127.0.0.1:8080/v1 (Hans appends /chat/completions), but the Anthropic provider base URL to http://127.0.0.1:8080 (Hans appends /v1/messages). Use the equivalent service names inside a container network. Other clients should use the base path they expect; the actual Anthropic endpoint is /v1/messages. In another terminal:
 
     curl -fsS http://127.0.0.1:8080/readyz
     curl -sS http://127.0.0.1:8080/v1/models
@@ -43,7 +43,8 @@ For CI, put the fixture and the test harness on a dedicated internal Docker netw
           - ./examples/two-turn.json:/fixture/scenario.json:ro
         networks: [test-lan]
       # Add the test client on test-lan with its model base URL
-      # set to http://llm-fixture:8080/v1.
+      # set to http://llm-fixture:8080/v1 for OpenAI,
+      # or http://llm-fixture:8080 for Hans's Anthropic provider.
     networks:
       test-lan:
         internal: true
@@ -85,7 +86,7 @@ Supported reply fields:
 - finish: stop, tool_calls, length, or content_filter; defaults to tool_calls when tools are present, otherwise stop.
 - usage: optional prompt/completion counts; streamed as final usage-only chunk if requested via stream_options.include_usage, otherwise only included in non-streaming responses.
 - delayMS: before first response, 0 to 30,000.
-- chunkDelayMS: between SSE delta/finish frames, 0 to 1,000.
+- chunkDelayMS: between SSE delta/finish frames, 0 to 1,000. A scenario whose conservative total scripted delay (including framing and hang) exceeds 210 seconds is rejected at startup.
 - status: exclusive scripted HTTP failure, 400 to 599; retryAfter optionally adds a Retry-After header in seconds.
 - fault: eof (ends the stream without finish or [DONE]) or hang (holds stream until client cancellation, capped at 30 seconds; only for streaming). Valid tool arguments are required; malformed wire bytes are not synthesized.
 
@@ -105,9 +106,9 @@ One process/container = one scenario execution. Concurrent caller allocation is 
 
 Use the optional step api selector ("chat", "responses", or "anthropic") to restrict a scripted response to one protocol, keeping JSON Pointers on that API's actual request shape. Without it any enabled generation API can consume a matching step. Embeddings are independent of generation steps.
 
-- POST /v1/messages: Anthropic Messages supports JSON and named SSE events: message_start, content blocks for text, thinking and tool_use, per-block argument deltas, message_delta, and message_stop. Uses the Anthropic error envelope and stop reasons. Test tool results via tool_result content blocks and synthetic image inputs via image source metadata. No actual provider calls or model-specific signatures.
+- POST /v1/messages: Anthropic Messages requires a positive integer max_tokens (fixture limit 10,000,000) and supports JSON and named SSE events: message_start, content blocks for text, thinking and tool_use, per-block argument deltas, message_delta, and message_stop. Uses the Anthropic error envelope and stop reasons. Test tool results via tool_result content blocks and synthetic image inputs via image source metadata. No actual provider calls or model-specific signatures.
 - POST /v1/responses: supports string input or arrays of message/function-call input items, text, synthetic reasoning summary, function calls and argument deltas, usage, and named SSE completion/incomplete events. previous_response_id is accepted only if the corresponding ID has been seen completing in this instance and store was not false. IDs are deterministic, scoped to this process (optionally set top-level instance to a distinct worker name, at most 32 ASCII alphanumeric, dash or underscore characters), and history is bounded by the maximum scenario length; the fixture remembers completed IDs, not user data or actual conversational history. Assert previous_response_id and any appended input using scenario JSON Pointer matches. Responses GET/delete, conversation objects, background execution and WebSockets are not supported. An actual model process would reconstruct conversation history; this fixture intentionally only validates wire semantics.
-- POST /v1/embeddings: string or up to 64 strings, returns deterministic float arrays derived from SHA-256 of input and dimension block index. Startup capabilities.embeddingDimensions defaults to 8, max 1024; a request may select dimensions at most the configured value. Inputs are never retained. Synthetic usage is zero. This is a repeatable vector fixture, not a semantic embedding model; do not benchmark relevance or retrieval quality with it. Token arrays and base64 encoding are unsupported.
+- POST /v1/embeddings: string or up to 64 strings, returns deterministic float32 arrays (encoding_format float, the API default) or base64-encoded little-endian float32 bytes (encoding_format base64, commonly used by SDKs), derived from SHA-256 of input and dimension block index. Startup capabilities.embeddingDimensions defaults to 8, max 1024; a request may select dimensions at most the configured value. Inputs are never retained. Synthetic usage is zero. This is a repeatable vector fixture, not a semantic embedding model; do not benchmark relevance or retrieval quality with it. Token arrays and encoding formats other than float/base64 are unsupported.
 
 All these endpoints are enabled by default. Set capabilities.chatCompletions, capabilities.responses, capabilities.anthropic or capabilities.embeddings to false to reject requests to the associated API. Global streaming, tools and imageInput settings also constrain generation endpoints.
 

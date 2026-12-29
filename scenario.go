@@ -184,6 +184,18 @@ func (s Scenario) validate() error {
 		if n > 128 {
 			return fmt.Errorf("too many fragments in %q", step.Name)
 		}
+		// Responses has the largest framing overhead: 3 stream lifecycle
+		// events + up to 5 framing events per text/reasoning block and 2
+		// additional events per tool beyond its already-counted start.
+		// Leave 30 seconds for I/O under the 4-minute server write deadline.
+		maxFrames := 13 + n + 2*len(r.Tools)
+		worst := r.DelayMS + maxFrames*r.ChunkDelayMS
+		if r.Fault == "hang" {
+			worst += 30000
+		}
+		if worst > 210000 {
+			return fmt.Errorf("scripted delays exceed 210-second stream budget in %q", step.Name)
+		}
 	}
 	return nil
 }
@@ -226,11 +238,12 @@ func decode(data []byte) (any, error) {
 }
 
 type state struct {
-	mu        sync.Mutex
-	scenario  Scenario
-	next      int
-	misses    int
-	completed map[string]bool
+	mu         sync.Mutex
+	scenario   Scenario
+	next       int
+	misses     int
+	responseMu sync.Mutex
+	completed  map[string]bool
 }
 
 func (s *state) take(req map[string]any, streaming bool, api string) (Step, int, bool) {
@@ -268,14 +281,26 @@ func (s *state) snapshot() map[string]any {
 	return map[string]any{"consumed": s.next, "remaining": len(s.scenario.Steps) - s.next, "mismatches": s.misses}
 }
 
-func (s *state) hasResponse(id string) bool { s.mu.Lock(); defer s.mu.Unlock(); return s.completed[id] }
-func (s *state) completeResponse(id string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *state) hasResponse(id string) bool {
+	s.responseMu.Lock()
+	defer s.responseMu.Unlock()
+	return s.completed[id]
+}
+
+// Serialize a continuation lookup with the terminal write and flush. Never
+// hold this lock during scripted delays or earlier streaming chunks.
+func (s *state) deliverResponse(id string, store bool, deliver func() bool) {
+	if !store {
+		deliver()
+		return
+	}
+	s.responseMu.Lock()
+	defer s.responseMu.Unlock()
+	if !deliver() {
+		return
+	}
 	if s.completed == nil {
 		s.completed = map[string]bool{}
 	}
 	s.completed[id] = true
 }
-
-func (s *state) forgetResponse(id string) { s.mu.Lock(); defer s.mu.Unlock(); delete(s.completed, id) }

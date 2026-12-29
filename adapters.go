@@ -3,10 +3,12 @@ package main
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -114,8 +116,9 @@ func (s *service) embeddings(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "invalid_model", "unknown fixture model")
 		return
 	}
-	if v := req["encoding_format"]; v != nil && v != "float" {
-		fail(w, 400, "unsupported_encoding", "only float encoding is supported")
+	format := req["encoding_format"]
+	if format != nil && format != "float" && format != "base64" {
+		fail(w, 400, "unsupported_encoding", "expected float or base64 encoding")
 		return
 	}
 	dim := c.dimensions()
@@ -156,7 +159,7 @@ func (s *service) embeddings(w http.ResponseWriter, r *http.Request) {
 	out := make([]any, 0, len(inputs))
 	for i, input := range inputs {
 		digest := sha256.Sum256([]byte(input))
-		vec := make([]float64, dim)
+		vec := make([]float32, dim)
 		for j := 0; j < dim; j += 8 {
 			if r.Context().Err() != nil {
 				return
@@ -166,10 +169,18 @@ func (s *service) embeddings(w http.ResponseWriter, r *http.Request) {
 			binary.BigEndian.PutUint32(block[32:], uint32(j/8))
 			hash := sha256.Sum256(block[:])
 			for k := 0; k < 8 && j+k < dim; k++ {
-				vec[j+k] = float64(binary.BigEndian.Uint32(hash[k*4:]))/2147483647.5 - 1
+				vec[j+k] = float32(float64(binary.BigEndian.Uint32(hash[k*4:]))/2147483647.5 - 1)
 			}
 		}
-		out = append(out, obj{"object": "embedding", "index": i, "embedding": vec})
+		var result any = vec
+		if format == "base64" {
+			wire := make([]byte, 4*len(vec))
+			for j, f := range vec {
+				binary.LittleEndian.PutUint32(wire[4*j:], math.Float32bits(f))
+			}
+			result = base64.StdEncoding.EncodeToString(wire)
+		}
+		out = append(out, obj{"object": "embedding", "index": i, "embedding": result})
 	}
 	writeJSON(w, 200, obj{"object": "list", "model": s.state.scenario.Model, "data": out, "usage": obj{"prompt_tokens": 0, "total_tokens": 0}})
 }
@@ -187,8 +198,7 @@ func emit(w http.ResponseWriter, ctx context.Context, delay int, kind string, pa
 	if _, err = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", kind, body); err != nil {
 		return false
 	}
-	w.(http.Flusher).Flush()
-	return true
+	return http.NewResponseController(w).Flush() == nil && ctx.Err() == nil
 }
 func streamHeaders(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "text/event-stream")
@@ -318,6 +328,16 @@ func (s *service) anthropic(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	stream, valid := streamOption(req)
+	maxTokens, ok := req["max_tokens"].(json.Number)
+	if !ok {
+		anthropicFail(w, 400, "invalid_input", "max_tokens must be a positive integer")
+		return
+	}
+	limit, err := maxTokens.Int64()
+	if err != nil || limit < 1 || limit > 10000000 {
+		anthropicFail(w, 400, "invalid_input", "max_tokens must be 1–10000000")
+		return
+	}
 	messages, validMsg := req["messages"].([]any)
 	if !valid || !validMsg || len(messages) == 0 || !checkToolRequest(req, c) {
 		anthropicFail(w, 400, "invalid_input", "invalid stream, messages or tools")
@@ -414,6 +434,45 @@ func (s *service) anthropic(w http.ResponseWriter, r *http.Request) {
 	event("message_stop", obj{})
 }
 
+func validResponseTool(p obj, c Capabilities) bool {
+	if !enabled(c.Tools) {
+		return false
+	}
+	id, ok := p["call_id"].(string)
+	if !ok || len(id) == 0 || len(id) > 128 {
+		return false
+	}
+	if p["type"] == "function_call" {
+		name, ok := p["name"].(string)
+		if !ok || len(name) == 0 || len(name) > 128 {
+			return false
+		}
+		args, ok := p["arguments"].(string)
+		if !ok {
+			return false
+		}
+		value, err := decode([]byte(args))
+		_, isObj := value.(map[string]any)
+		return err == nil && isObj
+	}
+	switch output := p["output"].(type) {
+	case string:
+		return true
+	case []any:
+		if len(output) == 0 || len(output) > 128 {
+			return false
+		}
+		for _, raw := range output {
+			part, ok := raw.(map[string]any)
+			if !ok || (part["type"] != "input_text" && part["type"] != "input_image") {
+				return false
+			}
+		}
+		return checkParts(output, c, "responses")
+	default:
+		return false
+	}
+}
 func (s *service) responses(w http.ResponseWriter, r *http.Request) {
 	c := s.state.scenario.Capabilities
 	if !enabled(c.Responses) {
@@ -450,8 +509,8 @@ func (s *service) responses(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if p["type"] == "function_call_output" || p["type"] == "function_call" {
-				if !enabled(c.Tools) {
-					fail(w, 400, "invalid_input", "tools disabled")
+				if !validResponseTool(p, c) {
+					fail(w, 400, "invalid_input", "invalid or disabled function call item")
 					return
 				}
 				continue
@@ -487,7 +546,7 @@ func (s *service) responses(w http.ResponseWriter, r *http.Request) {
 		items = append(items, obj{"type": "reasoning", "id": "rs_" + id, "summary": []obj{{"type": "summary_text", "text": strings.Join(rr.Reasoning, "")}}})
 	}
 	if len(rr.Text) > 0 {
-		items = append(items, obj{"type": "message", "id": msgID, "status": "completed", "role": "assistant", "content": []obj{{"type": "output_text", "text": strings.Join(rr.Text, ""), "annotations": []any{}}}})
+		items = append(items, obj{"type": "message", "id": msgID, "status": "completed", "role": "assistant", "content": []obj{{"type": "output_text", "text": strings.Join(rr.Text, ""), "annotations": []any{}, "logprobs": []any{}}}})
 	}
 	for i, t := range rr.Tools {
 		items = append(items, obj{"type": "function_call", "id": fmt.Sprintf("fc_%d_%d", n+1, i), "call_id": t.ID, "name": t.Name, "arguments": strings.Join(t.Args, ""), "status": "completed"})
@@ -502,16 +561,19 @@ func (s *service) responses(w http.ResponseWriter, r *http.Request) {
 		}
 		incomplete = obj{"reason": reason}
 	}
-	response := obj{"id": id, "object": "response", "created_at": 0, "status": status, "model": s.state.scenario.Model, "output": items, "previous_response_id": req["previous_response_id"], "incomplete_details": incomplete, "error": nil, "usage": obj{"input_tokens": input, "output_tokens": output, "total_tokens": input + output}}
+	response := obj{"id": id, "object": "response", "created_at": 0, "status": status, "model": s.state.scenario.Model, "output": items, "previous_response_id": req["previous_response_id"], "incomplete_details": incomplete, "error": nil, "usage": obj{"input_tokens": input, "input_tokens_details": obj{"cached_tokens": 0}, "output_tokens": output, "output_tokens_details": obj{"reasoning_tokens": 0}, "total_tokens": input + output}}
 	store := req["store"] != false && status == "completed"
 	if !stream {
-		if store && r.Context().Err() == nil {
-			s.state.completeResponse(id)
-		}
 		w.Header().Set("Content-Type", "application/json")
-		if err := json.NewEncoder(w).Encode(response); err != nil && store {
-			s.state.forgetResponse(id)
-		}
+		s.state.deliverResponse(id, store, func() bool {
+			if r.Context().Err() != nil {
+				return false
+			}
+			if err := json.NewEncoder(w).Encode(response); err != nil {
+				return false
+			}
+			return http.NewResponseController(w).Flush() == nil && r.Context().Err() == nil
+		})
 		return
 	}
 	streamHeaders(w)
@@ -541,16 +603,16 @@ func (s *service) responses(w http.ResponseWriter, r *http.Request) {
 		case "message":
 			added["content"] = []any{}
 			added["status"] = "in_progress"
-			part := obj{"type": "output_text", "text": "", "annotations": []any{}}
+			part := obj{"type": "output_text", "text": "", "annotations": []any{}, "logprobs": []any{}}
 			if !event("response.output_item.added", obj{"output_index": i, "item": added}) || !event("response.content_part.added", obj{"output_index": i, "item_id": item["id"], "content_index": 0, "part": part}) {
 				return
 			}
 			for _, t := range rr.Text {
-				if !event("response.output_text.delta", obj{"output_index": i, "item_id": item["id"], "content_index": 0, "delta": t}) {
+				if !event("response.output_text.delta", obj{"output_index": i, "item_id": item["id"], "content_index": 0, "delta": t, "logprobs": []any{}}) {
 					return
 				}
 			}
-			if !event("response.output_text.done", obj{"output_index": i, "item_id": item["id"], "content_index": 0, "text": strings.Join(rr.Text, "")}) || !event("response.content_part.done", obj{"output_index": i, "item_id": item["id"], "content_index": 0, "part": item["content"].([]obj)[0]}) {
+			if !event("response.output_text.done", obj{"output_index": i, "item_id": item["id"], "content_index": 0, "text": strings.Join(rr.Text, ""), "logprobs": []any{}}) || !event("response.content_part.done", obj{"output_index": i, "item_id": item["id"], "content_index": 0, "part": item["content"].([]obj)[0]}) {
 				return
 			}
 		case "function_call":
@@ -592,10 +654,13 @@ func (s *service) responses(w http.ResponseWriter, r *http.Request) {
 	if streamFault(r.Context(), rr) {
 		return
 	}
-	if store && r.Context().Err() == nil {
-		s.state.completeResponse(id)
+	// The terminal delay occurs before attempting delivery, not while holding
+	// the completed-ID lock: a concurrent continuation cannot observe an
+	// ID that has not been successfully sent.
+	if !pause(r.Context(), rr.ChunkDelayMS) {
+		return
 	}
-	if !event("response."+status, obj{"response": response}) && store {
-		s.state.forgetResponse(id)
-	}
+	s.state.deliverResponse(id, store, func() bool {
+		return emit(w, r.Context(), 0, "response."+status, obj{"response": response, "sequence_number": seq})
+	})
 }
