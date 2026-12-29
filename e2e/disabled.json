@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "model": "fixture",
+  "instance": "disabled",
+  "capabilities": {
+    "streaming": false,
+    "tools": false,
+    "imageInput": false,
+    "responses": false,
+    "anthropic": false,
+    "embeddings": false
+  },
+  "steps": [
+    {
+      "api": "chat",
+      "name": "plain",
+      "match": {
+        "/messages/0/content": "hello"
+      },
+      "reply": {
+        "text": [
+          "plain only"
+        ]
+      }
+    }
+  ]
+}
