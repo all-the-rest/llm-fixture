@@ -22,6 +22,14 @@ synthetic inputs before step reservation. The image-input flag enables
 opaque supplied image metadata shapes in Chat, Anthropic and no-store
 Responses. This is equivalent fixture validation only: no image decoding,
 file access, URL fetching or vision model is implemented.
+An opt-in `decision: true` capability accepts only synthetic label-only
+`POST /v1/systemone` scenarios with a fixed `decisionLabel` and optional
+`decisionTokens`. Requests require an opaque string state and an explicit choice
+question containing only label keys mapped to null. The response is scripted;
+there are no tool-choice questions, executable actions, model inference, or
+external calls. The flag is fixture-scenario-only, not advertised in the
+existing Go-compatible `/_fixture/capabilities` response. This experimental
+extension is not a Go parity claim.
 Embeddings use public deterministic fixture math (not a model), accept bounded
 string batches, and never consume sequential scenario steps. Fixtures emit tool calls
 but never execute any of them. Unsupported scenario features are refused

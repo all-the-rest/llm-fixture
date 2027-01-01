@@ -103,8 +103,8 @@ fn validate_scenario(doc: std.json.Doc) -> bool {
     let n=doc.root()
     if !only(n,["version","model","instance","steps","capabilities"]) { return false }
     if n.get("capabilities") is .Some(c) {
-        if !only(c,["embeddings","embeddingDimensions","responses","streaming","tools","imageInput","chatCompletions","anthropic"]) {return false}
-        for key in ["embeddings","responses","streaming","tools","chatCompletions","anthropic"] {if c.get(key) is .Some(v) {if v.as_bool().is_none(){return false}}}
+        if !only(c,["embeddings","embeddingDimensions","responses","streaming","tools","imageInput","chatCompletions","anthropic","decision"]) {return false}
+        for key in ["embeddings","responses","streaming","tools","chatCompletions","anthropic","decision"] {if c.get(key) is .Some(v) {if v.as_bool().is_none(){return false}}}
         if c.get("imageInput") is .Some(v) {if v.as_bool().is_none(){return false}}
         if c.get("embeddingDimensions") is .Some(v) {if v.as_u64().is_none() || int_field(c,"embeddingDimensions")>1024 {return false}}
     }
@@ -120,8 +120,8 @@ fn validate_scenario(doc: std.json.Doc) -> bool {
         let name=str_field(step,"name")
         if step.get("api") is .Some(api_value) { if !api_value.is_str() { return false } }
         let api=str_field(step,"api")
-        if name.is_empty() || name.len()>128 || !names.insert(name) || (api!="" && api!="chat" && api!="anthropic" && api!="responses") { return false }
-        if (api=="responses" && !capability(n,"responses")) || (api=="chat" && !capability(n,"chatCompletions")) || (api=="anthropic" && !capability(n,"anthropic")) {return false}
+        if name.is_empty() || name.len()>128 || !names.insert(name) || (api!="" && api!="chat" && api!="anthropic" && api!="responses" && api!="decision") { return false }
+        if (api=="decision" && !decision_enabled(n)) || (api=="responses" && !capability(n,"responses")) || (api=="chat" && !capability(n,"chatCompletions")) || (api=="anthropic" && !capability(n,"anthropic")) {return false}
         let .Some(pred)=step.get("match") else { return false }
         if !pred.is_object() || pred.len()==0 { return false }
         let fields=pred.fields()
@@ -130,7 +130,8 @@ fn validate_scenario(doc: std.json.Doc) -> bool {
             if !valid_pointer(p) { return false }
         }
         let .Some(reply)=step.get("reply") else { return false }
-        if !valid_reply_plan(reply) { return false }
+        if api=="decision" {if !valid_decision_reply(reply){return false}}
+        else if !valid_reply_plan(reply) {return false}
         if !capability(n,"tools") {if reply.get("tools") is .Some(t) {if t.len()!=0 {return false}}}
     }
     true
@@ -182,6 +183,7 @@ fn supported_request(input:std.json.DocNode,messages:std.json.DocNode,opts:Input
 fn matches_step(step: std.json.DocNode, req: std.json.DocNode, api: str, model: str) -> bool {
     if str_field(req,"model")!=model { return false }
     let allowed=str_field(step,"api")
+    if api=="decision" && allowed!="decision" {return false}
     if allowed!="" && allowed!=api { return false }
     let .Some(pred)=step.get("match") else { return false }
     let fields=pred.fields()

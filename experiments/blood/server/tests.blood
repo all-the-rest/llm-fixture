@@ -117,3 +117,34 @@ test "opaque image references remain inert and respect the synthetic capability"
     assert !response_text_parts(response.root(),ResponsePartOptions {images_enabled:false})
     assert !opaque_image_uri("file:fixture.png")
 }
+
+test "explicit label-only synthetic decision does not consume invalid requests" {
+    let scenario=std.json.Doc.parse("{\"version\":1,\"model\":\"fixture\",\"capabilities\":{\"decision\":true},\"steps\":[{\"api\":\"decision\",\"name\":\"classify\",\"match\":{\"/state\":\"sample\"},\"reply\":{\"decisionLabel\":\"blue\",\"decisionTokens\":4}}]}")?
+    assert validate_scenario(scenario)
+    provide {FixtureHttp(move scenario)} {
+        let invalid=http.call(http.Method.Post,"/v1/systemone","Content-Type: application/json\r\n","{\"model\":\"fixture\",\"state\":\"sample\",\"questions\":{\"label\":{\"type\":\"choice\",\"criteria\":{\"red\":null}}}}")
+        assert invalid.status==400u16
+        let before=http.call(http.Method.Get,"/_fixture/state")
+        let earlier=std.json.decode_bytes<Snapshot>(before.body.as_bytes())?
+        assert earlier.consumed==0 && earlier.remaining==1
+        let result=http.call(http.Method.Post,"/v1/systemone","Content-Type: application/json\r\n","{\"model\":\"fixture\",\"state\":\"sample\",\"questions\":{\"label\":{\"type\":\"choice\",\"criteria\":{\"blue\":null,\"red\":null}}}}")
+        assert result.status==200u16
+        assert std.bytes.to_str(result.body.as_bytes())?.contains("\"choice\":\"blue\"")
+        let state=http.call(http.Method.Get,"/_fixture/state")
+        let snapshot=std.json.decode_bytes<Snapshot>(state.body.as_bytes())?
+        assert snapshot.consumed==1 && snapshot.remaining==0 && snapshot.mismatches==0
+    }
+}
+
+// Pure input and reply validation, runnable on VM without host HTTP effects.
+test "decision fixtures accept only bounded inert labels" {
+    let input=std.json.Doc.parse("{\"model\":\"fixture\",\"state\":\"sample\",\"questions\":{\"label\":{\"type\":\"choice\",\"criteria\":{\"blue\":null}}}}")?
+    let reply=std.json.Doc.parse("{\"decisionLabel\":\"blue\",\"decisionTokens\":4}")?
+    let missing=std.json.Doc.parse("{\"decisionLabel\":\"red\"}")?
+    let extra=std.json.Doc.parse("{\"model\":\"fixture\",\"state\":\"sample\",\"questions\":{\"label\":{\"type\":\"choice\",\"criteria\":{\"blue\":\"description\"}}}}")?
+    assert valid_decision_input(input.root())
+    assert valid_decision_reply(reply.root())
+    assert decision_choice_offered(reply.root(),input.root())
+    assert !decision_choice_offered(missing.root(),input.root())
+    assert !valid_decision_input(extra.root())
+}
