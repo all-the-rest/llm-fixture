@@ -48,7 +48,11 @@ fn valid_fragments(n:std.json.DocNode,key:str)->bool {
     true
 }
 fn valid_reply_plan(reply:std.json.DocNode)->bool {
-    if !only(reply,["text","reasoning","tools","finish","usage","chunkDelayMS"]) || !valid_fragments(reply,"text") || !valid_fragments(reply,"reasoning") { return false }
+    if !only(reply,["text","reasoning","tools","finish","usage","chunkDelayMS","status","retryAfter"]) || !valid_fragments(reply,"text") || !valid_fragments(reply,"reasoning") { return false }
+    for key in ["status","retryAfter"] {if reply.get(key) is .Some(v) {if v.as_u64().is_none() {return false}}}
+    let status=int_field(reply,"status")
+    let retry=int_field(reply,"retryAfter")
+    if (status!=0 && (status<400 || status>599)) || retry>60 || (retry>0 && status==0) {return false}
     if reply.get("chunkDelayMS") is .Some(delay) { if delay.as_u64().is_none() || int_field(reply,"chunkDelayMS")>1000 { return false } }
     if reply.get("finish") is .Some(f) {
         let .Some(v)=f.as_str() else { return false }
@@ -70,6 +74,10 @@ fn valid_reply_plan(reply:std.json.DocNode)->bool {
             let json=std.json.Doc.parse(std.text.join(args,"")) catch { std.json.Bad { .. } => return false }
             if !json.root().is_object() { return false }
         }
+    }
+    if status>0 {
+        if count!=0 || !str_field(reply,"finish").is_empty() || int_field(reply,"chunkDelayMS")!=0 {return false}
+        if reply.get("usage") is .Some(u) {if !u.is_null() {return false}}
     }
     if count>128 || (13+count+2*tool_count)*int_field(reply,"chunkDelayMS")>210000 { return false }
     if reply.get("usage") is .Some(u) {

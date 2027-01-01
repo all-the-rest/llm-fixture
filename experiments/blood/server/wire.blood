@@ -16,3 +16,12 @@ fn chat_chunk(model: str, id: u64, delta: str, finish: str, include: bool) -> st
 }
 @derive(Copy)
 struct ChatOptions { stream:bool, include_usage:bool }
+
+
+fn scripted_error(status:u16,retry:u64,anth:bool)->http.Response {
+    let kind=if status==401u16 {"authentication_error"} else if status==403u16 {"permission_error"} else if status==404u16 {"not_found_error"} else if status==429u16 {"rate_limit_error"} else if status==529u16 {"overloaded_error"} else if status>=500u16 {"api_error"} else {"invalid_request_error"}
+    let body=if anth {"{\"type\":\"error\",\"error\":{\"type\":${quoted(kind)},\"message\":\"scripted upstream error\"}}"} else {"{\"error\":{\"message\":\"scripted upstream error\",\"type\":\"fixture_error\",\"code\":\"synthetic_error\"}}"}
+    let r=http.Response.text(status,body).with_content_type("application/json")
+    if retry>0 {return r.with_header("Retry-After","${retry}")}
+    r
+}

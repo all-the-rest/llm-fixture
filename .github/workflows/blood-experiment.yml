@@ -59,6 +59,7 @@ jobs:
           python anthropic_tools_smoke.py target/llm-fixture-blood-${{ matrix.target }}${{ matrix.suffix }}
           python embeddings_smoke.py target/llm-fixture-blood-${{ matrix.target }}${{ matrix.suffix }}
           python responses_smoke.py target/llm-fixture-blood-${{ matrix.target }}${{ matrix.suffix }}
+          python errors_smoke.py target/llm-fixture-blood-${{ matrix.target }}${{ matrix.suffix }}
           python -c "import hashlib,pathlib; p=pathlib.Path('target/llm-fixture-blood-${{ matrix.target }}${{ matrix.suffix }}'); p.with_suffix(p.suffix+'.sha256').write_text(hashlib.sha256(p.read_bytes()).hexdigest()+'  '+p.name+'\n')"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

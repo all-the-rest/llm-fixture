@@ -71,6 +71,8 @@ priv layer FixtureHttp(move scenario: std.json.Doc): http.App {
             let _=misses.fetch_add(1u64,std.sync.Ordering.AcqRel)
             return failure(409u16,"scenario_mismatch",anth)
         }
+        let status=int_field(reply,"status")
+        if status>0 {return scripted_error(status.to_u16(),int_field(reply,"retryAfter"),anth)}
         let response=if responses { let raw=str_field(root,"instance"); let instance=if raw.is_empty() {"fixture"} else {raw}; responses_plan(model,instance,current+1,plan,stream) }
         else if anth { anthropic_plan(model,current+1,plan,stream) }
         else { chat_plan(model,current+1,plan,ChatOptions {stream:stream,include_usage:include}) }

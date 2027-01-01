@@ -66,3 +66,14 @@ test "no-store Responses request yields the scripted response and refuses contin
         assert snapshot.consumed==1 && snapshot.mismatches==0
     }
 }
+
+test "scripted HTTP error reply fields are bounded and exclusive" {
+    let a=std.json.Doc.parse("{\"status\":429,\"retryAfter\":2}")?
+    let b=std.json.Doc.parse("{\"status\":200}")?
+    let c=std.json.Doc.parse("{\"status\":429,\"retryAfter\":61}")?
+    let d=std.json.Doc.parse("{\"retryAfter\":2}")?
+    let e=std.json.Doc.parse("{\"status\":429,\"text\":[\"not an error\"]}")?
+    assert valid_reply_plan(a.root())
+    assert !valid_reply_plan(b.root()) && !valid_reply_plan(c.root())
+    assert !valid_reply_plan(d.root()) && !valid_reply_plan(e.root())
+}

@@ -8,11 +8,20 @@ usage, readiness, models, deterministic float/base64 embeddings and state.
 Ordinary Responses JSON and progressive typed events are implemented only for
 explicit `store:false`; stored Responses and previous-response continuation
 remain unsupported and are refused before consuming a scenario step.
+Pinned HTTP v0.0.30 has pre-send and close callbacks but no synchronous
+terminal-flush acknowledgment: buffered replies can invoke close before
+socket writes, and live Pull close delivery may occur after other ready
+requests in the reactor batch. Do not infer completion from queued bytes
+or elapsed time. See the pinned implementation in
+[exchange.blood](https://github.com/anomalyco/blood/blob/v0.0.30/pkg/http/server/exchange.blood)
+and [app_service.blood](https://github.com/anomalyco/blood/blob/v0.0.30/pkg/http/server/app_service.blood).
+Matched ordinary scripted HTTP error replies use bounded status codes and
+Retry-After with protocol-specific JSON; they consume exactly one step.
 Embeddings use public deterministic fixture math (not a model), accept bounded
 string batches, and never consume sequential scenario steps. Fixtures emit tool calls
 but never execute any of them. Unsupported scenario features are refused
 before binding. Keep Go for image/vision, broader capabilities configuration, initial
-reply delays, fault/hang, scripted HTTP errors, stored Responses and continuation, and
+reply delays, fault/hang, stored Responses and continuation, and
 Docker use until complete native parity is established. This is not a full
 replacement. No real input, credentials or provider calls are needed.
 
@@ -37,6 +46,7 @@ python3 tools_smoke.py target/llm-fixture-blood
 python3 anthropic_tools_smoke.py target/llm-fixture-blood
 python3 embeddings_smoke.py target/llm-fixture-blood
 python3 responses_smoke.py target/llm-fixture-blood
+python3 errors_smoke.py target/llm-fixture-blood
 ```
 
 On Windows use the executable suffix `.exe`. To compare to the unmodified
@@ -48,13 +58,14 @@ state, and real inter-frame timing for both scripted tool protocols. The
 embedding smoke compares exact float32 bits and Base64, UTF-8 input,
 configured dimensions, ordinary invalid parameters and unchanged step state. Responses smoke
 compares complete parsed JSON/SSE frames, sequence numbers and inter-frame
-timing for explicit no-store replies and incomplete reasons. The Go production build and existing workflows
+timing for explicit no-store replies and incomplete reasons. The scripted
+error smoke compares exact JSON, HTTP status, Retry-After and step state. The Go production build and existing workflows
 are unchanged. Both servers are run on 127.0.0.1 only by the smoke script.
 
 Verified on Linux x86_64 in the development environment:
-compiler check, zero lint findings, 6/6 native tests, both native builds,
+compiler check, zero lint findings, 7/7 native tests, both native builds,
 Go test suite and shared actual HTTP comparison. Native binary size
-1,104,280 bytes (Blood progressive/embedding/no-store Responses native build) vs 8,719,456 bytes (Go 1.25.0
+1,108,376 bytes (Blood progressive/embedding/no-store Responses/error native build) vs 8,719,456 bytes (Go 1.25.0
 `-trimpath`, not size-tuned). The measured functionality differs; do not
 interpret this as a full-parity or optimized size comparison.
 
