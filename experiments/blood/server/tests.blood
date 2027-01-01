@@ -49,3 +49,20 @@ test "fixture vector uses stable public reference bits" {
     assert fixture_vector_base64(fixture_vector("different",8u64))=="1WWFvmBUcz+dLWW8++VAP9t8WL8Omg2/knFdPzqjEb8="
     assert fixture_vector_base64(fixture_vector("Grüße",8u64))=="WGEqP0NHWL/Itlw/S29PvqNCTD8UlgK/MoBAP2BqkL4="
 }
+
+test "no-store Responses request yields the scripted response and refuses continuation" {
+    let scenario=std.json.Doc.parse("{\"version\":1,\"model\":\"fixture\",\"steps\":[{\"api\":\"responses\",\"name\":\"a\",\"match\":{\"/input\":\"Hello\"},\"reply\":{\"text\":[\"ok\"]}}]}")?
+    assert validate_scenario(scenario)
+    provide {FixtureHttp(move scenario)} {
+        let rejected=http.call(http.Method.Post,"/v1/responses","Content-Type: application/json\r\n","{\"model\":\"fixture\",\"input\":\"Hello\"}")
+        assert rejected.status==400u16
+        let result=http.call(http.Method.Post,"/v1/responses","Content-Type: application/json\r\n","{\"model\":\"fixture\",\"input\":\"Hello\",\"store\":false}")
+        assert result.status==200u16
+        assert std.bytes.to_str(result.body.as_bytes())?.contains("resp_fixture_1")
+        let follow=http.call(http.Method.Post,"/v1/responses","Content-Type: application/json\r\n","{\"model\":\"fixture\",\"input\":\"Hello\",\"store\":false,\"previous_response_id\":\"resp_fixture_1\"}")
+        assert follow.status==400u16
+        let state=http.call(http.Method.Get,"/_fixture/state")
+        let snapshot=std.json.decode_bytes<Snapshot>(state.body.as_bytes())?
+        assert snapshot.consumed==1 && snapshot.mismatches==0
+    }
+}

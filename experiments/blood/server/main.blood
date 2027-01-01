@@ -13,6 +13,7 @@ priv layer FixtureHttp(move scenario: std.json.Doc): http.App {
         b.add(http.Method.Post,"/v1/chat/completions",5u32)?
         b.add(http.Method.Post,"/v1/messages",6u32)?
         b.add(http.Method.Post,"/v1/embeddings",7u32)?
+        b.add(http.Method.Post,"/v1/responses",8u32)?
     }
     fn handle(mut req: http.Request) -> http.Response {
         if http.unmatched_response(req) is .Some(res) { return res }
@@ -24,18 +25,25 @@ priv layer FixtureHttp(move scenario: std.json.Doc): http.App {
             1u32 => return http.Response.text(200u16,"{\"ready\":true}").with_content_type("application/json"),
             2u32 => return http.Response.json(200u16,Snapshot { consumed:current, remaining:steps.len()-current, mismatches:misses.load(std.sync.Ordering.Acquire) }),
             3u32 => return http.Response.text(200u16,"{\"object\":\"list\",\"data\":[{\"id\":${quoted(model)},\"object\":\"model\",\"created\":0,\"owned_by\":\"fixture\"}]}").with_content_type("application/json"),
-            4u32 => return http.Response.text(200u16,"{\"streaming\":true,\"tools\":true,\"imageInput\":false,\"chatCompletions\":true,\"responses\":false,\"anthropic\":true,\"embeddings\":${embedding_enabled(root)},\"embeddingDimensions\":${embedding_dim(root)}}").with_content_type("application/json"),
+            4u32 => return http.Response.text(200u16,"{\"streaming\":true,\"tools\":true,\"imageInput\":false,\"chatCompletions\":true,\"responses\":${responses_enabled(root)},\"anthropic\":true,\"embeddings\":${embedding_enabled(root)},\"embeddingDimensions\":${embedding_dim(root)}}").with_content_type("application/json"),
             _ => {}
         }
         let anth=req.route_id()==6u32
+        let responses=req.route_id()==8u32
         if req.body_bytes().len()>1048576 { return failure(413u16,"body_limit",anth) }
         let doc=std.json.Doc.parse_bytes(req.body_bytes()) catch { std.json.Bad { .. } => return failure(400u16,"invalid_json",anth) }
         let input=doc.root()
         if !input.is_object() { return failure(400u16,"invalid_json",anth) }
         if req.route_id()==7u32 { return embedding_reply(root,input,model) }
-        let .Some(messages)=input.get("messages") else { return failure(400u16,"invalid_messages",anth) }
-        if !messages.is_array() || messages.len()==0 { return failure(400u16,"invalid_messages",anth) }
-        if !supported_request(input,messages,anth) { return failure(400u16,"unsupported_input",anth) }
+        if responses {
+            if !responses_enabled(root) {return failure(400u16,"api_disabled",false)}
+            if input.get("previous_response_id") is .Some(prev) {if !prev.is_null(){return failure(400u16,"unknown_previous_response",false)}}
+            if !responses_input_valid(input){return failure(400u16,"invalid_input",false)}
+        } else {
+            let .Some(messages)=input.get("messages") else { return failure(400u16,"invalid_messages",anth) }
+            if !messages.is_array() || messages.len()==0 { return failure(400u16,"invalid_messages",anth) }
+            if !supported_request(input,messages,anth) { return failure(400u16,"unsupported_input",anth) }
+        }
         let stream=false
         if input.get("stream") is .Some(value) {
             let .Some(flag)=value.as_bool() else { return failure(400u16,"invalid_input",anth) }
@@ -45,7 +53,7 @@ priv layer FixtureHttp(move scenario: std.json.Doc): http.App {
             let max=int_field(input,"max_tokens")
             if max==0 || max>10000000 { return failure(400u16,"invalid_input",anth) }
         }
-        let api=if anth { "anthropic" } else { "chat" }
+        let api=if responses {"responses"} else if anth { "anthropic" } else { "chat" }
         let matched=false
         if steps.at(current) is .Some(step) { matched=matches_step(step,input,api,model) }
         if !matched {
@@ -63,7 +71,8 @@ priv layer FixtureHttp(move scenario: std.json.Doc): http.App {
             let _=misses.fetch_add(1u64,std.sync.Ordering.AcqRel)
             return failure(409u16,"scenario_mismatch",anth)
         }
-        let response=if anth { anthropic_plan(model,current+1,plan,stream) }
+        let response=if responses { let raw=str_field(root,"instance"); let instance=if raw.is_empty() {"fixture"} else {raw}; responses_plan(model,instance,current+1,plan,stream) }
+        else if anth { anthropic_plan(model,current+1,plan,stream) }
         else { chat_plan(model,current+1,plan,ChatOptions {stream:stream,include_usage:include}) }
         if stream { return response.with_header("X-Fixture-Chunk-Delay","${delay}") }
         response

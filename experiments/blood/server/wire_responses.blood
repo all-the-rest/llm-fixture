@@ -1,0 +1,128 @@
+namespace llm_fixture
+fn response_event(mut body:str, mut seq:u64, kind:str, fields:str) {
+    body.push("event: "); body.push(kind); body.push("\n")
+    sse(mut body,"{\"type\":${quoted(kind)},\"sequence_number\":${seq}${fields}}")
+    seq+=1
+}
+fn response_text_part(text:str)->str { "{\"type\":\"output_text\",\"text\":${quoted(text)},\"annotations\":[],\"logprobs\":[]}" }
+fn response_summary_part(text:str)->str { "{\"type\":\"summary_text\",\"text\":${quoted(text)}}" }
+fn response_reasoning(id:str,summary:str)->str { "{\"type\":\"reasoning\",\"id\":${quoted(id)},\"summary\":${summary}}" }
+fn response_message(id:str,status:str,content:str)->str { "{\"type\":\"message\",\"id\":${quoted(id)},\"status\":${quoted(status)},\"role\":\"assistant\",\"content\":${content}}" }
+struct FunctionFields { id:str, call_id:str, name:str, status:str, args:str }
+fn response_function(f:FunctionFields)->str { "{\"type\":\"function_call\",\"id\":${quoted(f.id)},\"call_id\":${quoted(f.call_id)},\"name\":${quoted(f.name)},\"arguments\":${quoted(f.args)},\"status\":${quoted(f.status)}}" }
+struct ResponseFields { id:str, model:str, status:str, items:str, usage:str, incomplete:str }
+fn response_root(r:ResponseFields)->str {
+    "{\"id\":${quoted(r.id)},\"object\":\"response\",\"created_at\":0,\"status\":${quoted(r.status)},\"model\":${quoted(r.model)},\"output\":${r.items},\"parallel_tool_calls\":true,\"tool_choice\":\"auto\",\"tools\":[],\"previous_response_id\":null,\"incomplete_details\":${r.incomplete},\"error\":null,\"usage\":${r.usage}}"
+}
+fn responses_plan(model:str,instance:str,n:u64,p:ReplyPlan,stream:bool)->http.Response {
+    let id="resp_${instance}_${n}"
+    let rid="rs_${id}"
+    let mid="msg_fixture_${n}"
+    let reasoning=std.text.join(p.reasoning,"")
+    let text=std.text.join(p.text,"")
+    let items=Vec.new<str>()
+    let reason_part=response_summary_part(reasoning)
+    let text_part=response_text_part(text)
+    if !p.reasoning.is_empty() { items.push(response_reasoning(rid,"[${reason_part}]")) }
+    if !p.text.is_empty() { items.push(response_message(mid,"completed","[${text_part}]")) }
+    for i in 0..p.tools.len() {
+        let t=p.tools[i]
+        items.push(response_function(FunctionFields {id:"fc_${n}_${i}",call_id:t.id.clone(),name:t.name.clone(),status:"completed",args:std.text.join(t.args,"")}))
+    }
+    let status=if p.finish=="length" || p.finish=="content_filter" {"incomplete"} else {"completed"}
+    let incomplete=if p.finish=="length" {"{\"reason\":\"max_output_tokens\"}"} else if p.finish=="content_filter" {"{\"reason\":\"content_filter\"}"} else {"null"}
+    let usage="{\"input_tokens\":${p.prompt},\"input_tokens_details\":{\"cached_tokens\":0},\"output_tokens\":${p.completion},\"output_tokens_details\":{\"reasoning_tokens\":0},\"total_tokens\":${p.prompt+p.completion}}"
+    let final_response=response_root(ResponseFields {id:id.clone(),model:model.clone(),status:status.clone(),items:"[${std.text.join(items,",")}]",usage,incomplete:incomplete.clone()})
+    if !stream { return http.Response.text(200u16,final_response).with_content_type("application/json") }
+    let body:str=""
+    let seq=0u64
+    let index=0u64
+    let start=response_root(ResponseFields {id:id.clone(),model:model.clone(),status:"in_progress",items:"[]",usage:"null",incomplete:incomplete.clone()})
+    response_event(mut body,mut seq,"response.created",",\"response\":${start}")
+    response_event(mut body,mut seq,"response.in_progress",",\"response\":${start}")
+    if !p.reasoning.is_empty() {
+        let fields=",\"output_index\":${index},\"item_id\":${quoted(rid)},\"summary_index\":0"
+        let added=response_reasoning(rid,"[]")
+        response_event(mut body,mut seq,"response.output_item.added",",\"output_index\":${index},\"item\":${added}")
+        response_event(mut body,mut seq,"response.reasoning_summary_part.added","${fields},\"part\":${response_summary_part("")}")
+        for f in p.reasoning { response_event(mut body,mut seq,"response.reasoning_summary_text.delta","${fields},\"delta\":${quoted(f)}") }
+        response_event(mut body,mut seq,"response.reasoning_summary_text.done","${fields},\"text\":${quoted(reasoning)}")
+        response_event(mut body,mut seq,"response.reasoning_summary_part.done","${fields},\"part\":${reason_part}")
+        response_event(mut body,mut seq,"response.output_item.done",",\"output_index\":${index},\"item\":${items[index]}")
+        index+=1
+    }
+    if !p.text.is_empty() {
+        let fields=",\"output_index\":${index},\"item_id\":${quoted(mid)},\"content_index\":0"
+        let added=response_message(mid,"in_progress","[]")
+        response_event(mut body,mut seq,"response.output_item.added",",\"output_index\":${index},\"item\":${added}")
+        response_event(mut body,mut seq,"response.content_part.added","${fields},\"part\":${response_text_part("")}")
+        for f in p.text { response_event(mut body,mut seq,"response.output_text.delta","${fields},\"delta\":${quoted(f)},\"logprobs\":[]") }
+        response_event(mut body,mut seq,"response.output_text.done","${fields},\"text\":${quoted(text)},\"logprobs\":[]")
+        response_event(mut body,mut seq,"response.content_part.done","${fields},\"part\":${text_part}")
+        response_event(mut body,mut seq,"response.output_item.done",",\"output_index\":${index},\"item\":${items[index]}")
+        index+=1
+    }
+    for i in 0..p.tools.len() {
+        let t=p.tools[i]
+        let fid="fc_${n}_${i}"
+        let fields=",\"output_index\":${index},\"item_id\":${quoted(fid)}"
+        let added=response_function(FunctionFields {id:fid,call_id:t.id.clone(),name:t.name.clone(),status:"in_progress",args:""})
+        response_event(mut body,mut seq,"response.output_item.added",",\"output_index\":${index},\"item\":${added}")
+        for f in t.args { response_event(mut body,mut seq,"response.function_call_arguments.delta","${fields},\"delta\":${quoted(f)}") }
+        response_event(mut body,mut seq,"response.function_call_arguments.done","${fields},\"arguments\":${quoted(std.text.join(t.args,""))}")
+        response_event(mut body,mut seq,"response.output_item.done",",\"output_index\":${index},\"item\":${items[index]}")
+        index+=1
+    }
+    response_event(mut body,mut seq,"response.${status}",",\"response\":${final_response}")
+    http.Response.text(200u16,move body).with_content_type("text/event-stream").with_header("Cache-Control","no-cache").with_header("X-Accel-Buffering","no")
+}
+fn responses_enabled(root:std.json.DocNode)->bool {
+    if root.get("capabilities") is .Some(c) {if c.get("responses") is .Some(v) {return v.as_bool() ?? false}}
+    true
+}
+fn response_text_parts(parts:std.json.DocNode,tool_output:bool=false)->bool {
+    if !parts.is_array() {return false}
+    for i in 0..parts.len() {
+        let .Some(p)=parts.at(i) else {return false}
+        let kind=str_field(p,"type")
+        if tool_output {if kind!="input_text" {return false}}
+        else if kind!="text" && kind!="input_text" && kind!="output_text" {return false}
+        let .Some(t)=p.get("text") else {return false}
+        if !t.is_str() {return false}
+    }
+    true
+}
+fn responses_input_valid(req:std.json.DocNode)->bool {
+    if req.get("tools") is .Some(t) {if !t.is_null() && !t.is_array(){return false}}
+    if req.get("conversation") is .Some(c) {if !c.is_null(){return false}}
+    if req.get("background") is .Some(b) {if b.as_bool() == .Some(true){return false}}
+    // Explicit no-store only until continuation lifecycle is proved.
+    let .Some(store)=req.get("store") else {return false}
+    if store.as_bool() != .Some(false) {return false}
+    let .Some(input)=req.get("input") else {return false}
+    if input.is_str() {return true}
+    if !input.is_array() {return false}
+    for i in 0..input.len() {
+        let .Some(p)=input.at(i) else {return false}
+        if !p.is_object() {return false}
+        let kind=str_field(p,"type")
+        if kind=="reasoning" {continue}
+        if kind=="function_call" || kind=="function_call_output" {
+            let id=str_field(p,"call_id")
+            if id.is_empty() || id.len()>128 {return false}
+            if kind=="function_call" {
+                let name=str_field(p,"name")
+                if name.is_empty() || name.len()>128 {return false}
+                let args=std.json.Doc.parse(str_field(p,"arguments")) catch {std.json.Bad { .. }=>return false}
+                if !args.root().is_object(){return false}
+            } else {
+                let .Some(o)=p.get("output") else {return false}
+                if !o.is_str() && (!o.is_array() || o.len()==0 || o.len()>128 || !response_text_parts(o,true)) {return false}
+            }
+        } else {
+            let .Some(content)=p.get("content") else {return false}
+            if !content.is_str() && !response_text_parts(content) {return false}
+        }
+    }
+    true
+}

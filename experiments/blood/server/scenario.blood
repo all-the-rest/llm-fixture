@@ -95,7 +95,8 @@ fn validate_scenario(doc: std.json.Doc) -> bool {
     let n=doc.root()
     if !only(n,["version","model","instance","steps","capabilities"]) { return false }
     if n.get("capabilities") is .Some(c) {
-        if !only(c,["embeddings","embeddingDimensions"]) {return false}
+        if !only(c,["embeddings","embeddingDimensions","responses"]) {return false}
+        if c.get("responses") is .Some(v) {if v.as_bool().is_none() {return false}}
         if c.get("embeddings") is .Some(v) {if v.as_bool().is_none() {return false}}
         if c.get("embeddingDimensions") is .Some(v) {if v.as_u64().is_none() || int_field(c,"embeddingDimensions")>1024 {return false}}
     }
@@ -111,7 +112,8 @@ fn validate_scenario(doc: std.json.Doc) -> bool {
         let name=str_field(step,"name")
         if step.get("api") is .Some(api_value) { if !api_value.is_str() { return false } }
         let api=str_field(step,"api")
-        if name.is_empty() || name.len()>128 || !names.insert(name) || (api!="" && api!="chat" && api!="anthropic") { return false }
+        if name.is_empty() || name.len()>128 || !names.insert(name) || (api!="" && api!="chat" && api!="anthropic" && api!="responses") { return false }
+        if api=="responses" && !responses_enabled(n) {return false}
         let .Some(pred)=step.get("match") else { return false }
         if !pred.is_object() || pred.len()==0 { return false }
         let fields=pred.fields()
