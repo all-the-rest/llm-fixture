@@ -23,7 +23,7 @@ priv layer FixtureHttp(move scenario: std.json.Doc): http.App {
             1u32 => return http.Response.text(200u16,"{\"ready\":true}").with_content_type("application/json"),
             2u32 => return http.Response.json(200u16,Snapshot { consumed:current, remaining:steps.len()-current, mismatches:misses.load(std.sync.Ordering.Acquire) }),
             3u32 => return http.Response.text(200u16,"{\"object\":\"list\",\"data\":[{\"id\":${quoted(model)},\"object\":\"model\",\"created\":0,\"owned_by\":\"fixture\"}]}").with_content_type("application/json"),
-            4u32 => return http.Response.text(200u16,"{\"streaming\":false,\"bufferedSse\":true,\"tools\":false,\"imageInput\":false,\"chatCompletions\":true,\"responses\":false,\"anthropic\":true,\"embeddings\":false}").with_content_type("application/json"),
+            4u32 => return http.Response.text(200u16,"{\"streaming\":true,\"tools\":true,\"imageInput\":false,\"chatCompletions\":true,\"responses\":false,\"anthropic\":true,\"embeddings\":false}").with_content_type("application/json"),
             _ => {}
         }
         let anth=req.route_id()==6u32
@@ -33,7 +33,7 @@ priv layer FixtureHttp(move scenario: std.json.Doc): http.App {
         if !input.is_object() { return failure(400u16,"invalid_json",anth) }
         let .Some(messages)=input.get("messages") else { return failure(400u16,"invalid_messages",anth) }
         if !messages.is_array() || messages.len()==0 { return failure(400u16,"invalid_messages",anth) }
-        if !supported_request(input,messages) { return failure(400u16,"unsupported_input",anth) }
+        if !supported_request(input,messages,anth) { return failure(400u16,"unsupported_input",anth) }
         let stream=false
         if input.get("stream") is .Some(value) {
             let .Some(flag)=value.as_bool() else { return failure(400u16,"invalid_input",anth) }
@@ -52,10 +52,8 @@ priv layer FixtureHttp(move scenario: std.json.Doc): http.App {
         }
         let .Some(step)=steps.at(current) else { return failure(409u16,"scenario_mismatch",anth) }
         let .Some(reply)=step.get("reply") else { return http.Response.status(500u16) }
-        let fragments=text_parts(reply)
-        let prompt=0u64
-        let completion=0u64
-        if reply.get("usage") is .Some(usage) { prompt=int_field(usage,"prompt"); completion=int_field(usage,"completion") }
+        let plan=reply_plan(reply)
+        let delay=plan.chunk_delay
         let include=false
         if input.get("stream_options") is .Some(options) { if options.get("include_usage") is .Some(flag) { include=flag.as_bool() ?? false } }
         let (_,reserved)=next.compare_exchange(current,current+1,std.sync.Ordering.AcqRel,std.sync.Ordering.Acquire)
@@ -63,8 +61,10 @@ priv layer FixtureHttp(move scenario: std.json.Doc): http.App {
             let _=misses.fetch_add(1u64,std.sync.Ordering.AcqRel)
             return failure(409u16,"scenario_mismatch",anth)
         }
-        if anth { anthropic_reply(model,current+1,fragments,prompt,completion,stream) }
-        else { chat_reply(model,current+1,fragments,prompt,completion,ChatOptions {stream:stream,include_usage:include}) }
+        let response=if anth { anthropic_plan(model,current+1,plan,stream) }
+        else { chat_plan(model,current+1,plan,ChatOptions {stream:stream,include_usage:include}) }
+        if stream { return response.with_header("X-Fixture-Chunk-Delay","${delay}") }
+        response
     }
 }
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
@@ -87,8 +87,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, 
     let bytes=std.sys.Fs.read_regular_bounded_nofollow(file,1048576) catch { std.sys.IoError { .. } => return 2u8 }
     let scenario=std.json.Doc.parse_bytes(bytes.view_of()) catch { std.json.Bad { .. } => return 2u8 }
     if !validate_scenario(scenario) { return 2u8 }
-    provide { FixtureHttp(move scenario) } {
-        http.serve(port) catch {
+    provide { FixtureHttp(move scenario), Progressive, http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+        http.serve_exchange(port,http.ServeOptions {tick_ms:.Some(10u64),max_conns:64u64,config:http.Config {max_body:1048576u64,max_head:16384u64,idle_ms:10000u64,write_ms:240000u64}}) catch {
             std.sys.IoError { .. } | http.RouteConflict.Duplicate { .. } |
             http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } |
             http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } |

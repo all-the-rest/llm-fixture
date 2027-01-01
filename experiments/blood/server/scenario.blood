@@ -17,14 +17,79 @@ fn only(n: std.json.DocNode, permitted: Vec<str>) -> bool {
     }
     true
 }
-fn text_parts(reply: std.json.DocNode) -> Vec<str> {
-    let parts = Vec.new<str>()
-    if reply.get("text") is .Some(items) {
+struct ToolPlan {
+    id: str
+    name: str
+    args: Vec<str>
+}
+struct ReplyPlan {
+    text: Vec<str>
+    reasoning: Vec<str>
+    tools: Vec<ToolPlan>
+    finish: str
+    prompt: u64 = 0u64
+    completion: u64 = 0u64
+    has_usage: bool = false
+    chunk_delay: u64 = 0u64
+}
+fn fragments(n:std.json.DocNode,key:str)->Vec<str> {
+    let out=Vec.new<str>()
+    if n.get(key) is .Some(items) { for i in 0..items.len() { if items.at(i) is .Some(item) { if item.as_str() is .Some(s) { out.push(move s) } } } }
+    out
+}
+fn valid_fragments(n:std.json.DocNode,key:str)->bool {
+    if n.get(key) is .Some(items) {
+        if !items.is_array() || items.len()>128 { return false }
         for i in 0..items.len() {
-            if items.at(i) is .Some(item) { if item.as_str() is .Some(s) { parts.push(move s) } }
+            let .Some(item)=items.at(i) else { return false }
+            if !item.is_str() { return false }
         }
     }
-    parts
+    true
+}
+fn valid_reply_plan(reply:std.json.DocNode)->bool {
+    if !only(reply,["text","reasoning","tools","finish","usage","chunkDelayMS"]) || !valid_fragments(reply,"text") || !valid_fragments(reply,"reasoning") { return false }
+    if reply.get("chunkDelayMS") is .Some(delay) { if delay.as_u64().is_none() || int_field(reply,"chunkDelayMS")>1000 { return false } }
+    if reply.get("finish") is .Some(f) {
+        let .Some(v)=f.as_str() else { return false }
+        if v!=""&&v!="stop"&&v!="tool_calls"&&v!="length"&&v!="content_filter" { return false }
+    }
+    let count=fragments(reply,"text").len()+fragments(reply,"reasoning").len()
+    let tool_count=0u64
+    let ids=Set.new<str>()
+    if reply.get("tools") is .Some(tools) {
+        if !tools.is_array() || tools.len()>128 { return false }
+        tool_count=tools.len()
+        for i in 0..tools.len() {
+            let .Some(tool)=tools.at(i) else { return false }
+            if !only(tool,["id","name","args"]) || !valid_fragments(tool,"args") { return false }
+            let id=str_field(tool,"id")
+            if id.is_empty() || str_field(tool,"name").is_empty() || !ids.insert(id) { return false }
+            let args=fragments(tool,"args")
+            count+=1+args.len()
+            let json=std.json.Doc.parse(std.text.join(args,"")) catch { std.json.Bad { .. } => return false }
+            if !json.root().is_object() { return false }
+        }
+    }
+    if count>128 || (13+count+2*tool_count)*int_field(reply,"chunkDelayMS")>210000 { return false }
+    if reply.get("usage") is .Some(u) {
+        if !only(u,["prompt","completion"]) { return false }
+        for name in ["prompt","completion"] { if u.get(name) is .Some(v) { if v.as_u64().is_none() || int_field(u,name)>10000000 { return false } } }
+    }
+    true
+}
+fn reply_plan(reply:std.json.DocNode)->ReplyPlan {
+    let tools=Vec.new<ToolPlan>()
+    if reply.get("tools") is .Some(items) {
+        for i in 0..items.len() {
+            if items.at(i) is .Some(t) { tools.push(ToolPlan {id:str_field(t,"id"),name:str_field(t,"name"),args:fragments(t,"args")}) }
+        }
+    }
+    let finish=str_field(reply,"finish")
+    if finish.is_empty() { finish=if tools.is_empty() {"stop"} else {"tool_calls"} }
+    let plan=ReplyPlan {text:fragments(reply,"text"),reasoning:fragments(reply,"reasoning"),tools:move tools,finish:move finish,chunk_delay:int_field(reply,"chunkDelayMS")}
+    if reply.get("usage") is .Some(u) { plan.has_usage=true; plan.prompt=int_field(u,"prompt");plan.completion=int_field(u,"completion") }
+    plan
 }
 fn validate_scenario(doc: std.json.Doc) -> bool {
     let n=doc.root()
@@ -50,49 +115,43 @@ fn validate_scenario(doc: std.json.Doc) -> bool {
             if !valid_pointer(p) { return false }
         }
         let .Some(reply)=step.get("reply") else { return false }
-        if !only(reply,["text","usage"]) { return false }
-        let .Some(text)=reply.get("text") else { return false }
-        if !text.is_array() || text.len()==0 || text.len()>128 { return false }
-        for j in 0..text.len() {
-            let .Some(fragment)=text.at(j) else { return false }
-            if !fragment.is_str() { return false }
-        }
-        if reply.get("usage") is .Some(u) {
-            if !only(u,["prompt","completion"]) { return false }
-            let .Some(p)=u.get("prompt") else { return false }
-            let .Some(c)=u.get("completion") else { return false }
-            if p.as_u64().is_none() || c.as_u64().is_none() || int_field(u,"prompt")>10000000 || int_field(u,"completion")>10000000 { return false }
-        }
+        if !valid_reply_plan(reply) { return false }
     }
     true
 }
-fn supported_text(content:std.json.DocNode)->bool {
-    if content.is_str() { return true }
-    if !content.is_array() || content.len()==0 { return false }
+fn supported_content(content:std.json.DocNode,anth:bool,depth:u64=0u64)->bool {
+    if depth>16 {return false}
+    if content.is_str() || content.is_null() {return true}
+    if !content.is_array() {return false}
     for i in 0..content.len() {
-        let .Some(part)=content.at(i) else { return false }
-        if str_field(part,"type")!="text" { return false }
-        let .Some(value)=part.get("text") else { return false }
-        if !value.is_str() { return false }
+        let .Some(part)=content.at(i) else {return false}
+        let kind=str_field(part,"type")
+        if kind=="text" || (anth && (kind=="input_text"||kind=="output_text")) {
+            let .Some(value)=part.get("text") else {return false}
+            if !value.is_str() {return false}
+        } else if anth && kind=="tool_use" {
+            if str_field(part,"id").is_empty() || str_field(part,"name").is_empty() {return false}
+            let .Some(input)=part.get("input") else {return false}
+            if !input.is_object() {return false}
+        } else if anth && kind=="tool_result" {
+            if str_field(part,"tool_use_id").is_empty() {return false}
+            if part.get("content") is .Some(value) {if !supported_content(value,anth,depth+1) {return false}}
+        } else if anth && kind=="thinking" { }
+        else {return false}
     }
     true
 }
-fn supported_request(input:std.json.DocNode,messages:std.json.DocNode)->bool {
-    if input.get("tools") is .Some(tools) {
-        if !tools.is_array() || tools.len()!=0 { return false }
-    }
-    if input.get("tool_choice") is .Some(choice) {
-        if choice.as_str()!=.Some("none") { return false }
-    }
+fn supported_request(input:std.json.DocNode,messages:std.json.DocNode,anth:bool)->bool {
+    if input.get("tools") is .Some(tools) {if !tools.is_null()&&!tools.is_array(){return false}}
     for i in 0..messages.len() {
-        let .Some(msg)=messages.at(i) else { return false }
+        let .Some(msg)=messages.at(i) else {return false}
         let role=str_field(msg,"role")
-        if role!="system" && role!="developer" && role!="user" && role!="assistant" { return false }
-        if msg.get("tool_calls").is_some() || msg.get("tool_call_id").is_some() { return false }
-        let .Some(content)=msg.get("content") else { return false }
-        if !supported_text(content) { return false }
+        if anth {if role!="user"&&role!="assistant" {return false}}
+        else {if role.is_empty(){return false}}
+        if msg.get("content") is .Some(content) {if !supported_content(content,anth){return false}; if anth && content.is_null(){return false}}
+        else if anth {return false}
     }
-    if input.get("system") is .Some(system) { if !supported_text(system) { return false } }
+    if input.get("system") is .Some(system) {if !supported_content(system,anth){return false}}
     true
 }
 fn matches_step(step: std.json.DocNode, req: std.json.DocNode, api: str, model: str) -> bool {

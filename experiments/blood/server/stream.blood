@@ -1,0 +1,57 @@
+namespace llm_fixture
+
+struct OutputFlight {
+    frames: Vec<str>
+    index: u64 = 0u64
+    offset: u64 = 0u64
+    delay_ns: u64 = 0u64
+    ready_ns: u64 = 0u64
+}
+
+priv layer Progressive: http.Exchange needs { http.App, std.sys.Clock } {
+    let flights: std.sync.Shared<std.sync.Mutex<Map<u64,OutputFlight>>> = std.sync.Shared.new_mutex<Map<u64,OutputFlight>>(Map.new<u64,OutputFlight>())
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if (meta.route_id==5u32 || meta.route_id==6u32) && flights.with_mutex(|mut xs| xs.len())>=16 {
+            return http.Outcome.Reply(failure(503u16,"capacity",meta.route_id==6u32))
+        }
+        let response=http.App.handle(mut req)
+        if response.status!=200u16 || response.content_type!="text/event-stream" { return http.Outcome.Reply(move response) }
+        let text=std.bytes.to_str(response.body.as_bytes()) catch { std.Malformed { .. } => return http.Outcome.Abort }
+        if text.len()>8*1024*1024 { return http.Outcome.Abort }
+        let raw_delay=response.header("X-Fixture-Chunk-Delay") ?? "0"
+        let delay=std.num.parse_u64(raw_delay) catch { std.Malformed { .. } | std.Overflow { .. } => return http.Outcome.Abort }
+        if delay>1000 { return http.Outcome.Abort }
+        let frames=Vec.new<str>()
+        for frame in std.text.split(text,"\n\n") {
+            if !frame.is_empty() { frames.push("${frame}\n\n") }
+        }
+        if frames.is_empty() { return http.Outcome.Abort }
+        let key=meta.conn_id.raw()
+        let ns=delay*1000000u64
+        let item=OutputFlight {frames:move frames,delay_ns:ns,ready_ns:std.sys.Clock.now()+ns}
+        flights.with_mutex(|mut xs| { xs.insert(key,move item) })
+        let head=(try http.ResponseHead.sse().with_header("X-Accel-Buffering","no")).ok() ?? http.ResponseHead.sse()
+        http.Outcome.Pull {head,flight:http.FlightId.new(key)}
+    }
+    fn pull(_meta:http.RequestMeta,flight:http.FlightId,mut out:std.bytes.Bytes) -> http.PullStep {
+        let key=flight.raw()
+        let .Some(s)=flights.with_mutex(|mut xs| xs.remove(key)) else { return http.PullStep.Abort }
+        let now=std.sys.Clock.now()
+        if now<s.ready_ns { flights.with_mutex(|mut xs| { xs.insert(key,move s) }); return http.PullStep.Wait }
+        if s.index>=s.frames.len() { return http.PullStep.Done }
+        let frame=s.frames[s.index].clone()
+        let limit=std.num.min(16384u64,frame.len()-s.offset)
+        out.push_str_range(frame,s.offset,limit)
+        s.offset+=limit
+        if s.offset==frame.len() {
+            s.offset=0u64
+            s.index+=1u64
+            if s.index==s.frames.len() { return http.PullStep.Done }
+            s.ready_ns=now+s.delay_ns
+        }
+        flights.with_mutex(|mut xs| { xs.insert(key,move s) })
+        http.PullStep.More
+    }
+    fn on_close(meta:http.RequestMeta,_reason:http.StreamCloseReason) { let _=flights.with_mutex(|mut xs| xs.remove(meta.conn_id.raw())) }
+}

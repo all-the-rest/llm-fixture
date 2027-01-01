@@ -16,33 +16,3 @@ fn chat_chunk(model: str, id: u64, delta: str, finish: str, include: bool) -> st
 }
 @derive(Copy)
 struct ChatOptions { stream:bool, include_usage:bool }
-fn chat_reply(model: str,id: u64,fragments: Vec<str>,input: u64,output: u64,options:ChatOptions) -> http.Response {
-    let stream=options.stream
-    let include=options.include_usage
-    let usage="{\"prompt_tokens\":${input},\"completion_tokens\":${output},\"total_tokens\":${input+output}}"
-    if !stream {
-        let content=quoted(std.text.join(fragments,""))
-        return http.Response.text(200u16,"{\"id\":\"chatcmpl-fixture-${id}\",\"object\":\"chat.completion\",\"created\":0,\"model\":${quoted(model)},\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":${content}},\"finish_reason\":\"stop\"}],\"usage\":${usage}}").with_content_type("application/json")
-    }
-    let body: str=""
-    sse(mut body,chat_chunk(model,id,"{\"role\":\"assistant\",\"content\":\"\"}","null",include))
-    for fragment in fragments { sse(mut body,chat_chunk(model,id,"{\"content\":${quoted(fragment)}}","null",include)) }
-    sse(mut body,chat_chunk(model,id,"{}","\"stop\"",include))
-    if include { sse(mut body,"{\"id\":\"chatcmpl-fixture-${id}\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":${quoted(model)},\"choices\":[],\"usage\":${usage}}") }
-    sse(mut body,"[DONE]")
-    http.Response.text(200u16,move body).with_content_type("text/event-stream").with_header("Cache-Control","no-cache").with_header("X-Accel-Buffering","no")
-}
-fn anthropic_reply(model: str,id: u64,fragments: Vec<str>,input: u64,output: u64,stream: bool) -> http.Response {
-    if !stream {
-        let content=quoted(std.text.join(fragments,""))
-        return http.Response.text(200u16,"{\"id\":\"msg_fixture_${id}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":${quoted(model)},\"content\":[{\"type\":\"text\",\"text\":${content}}],\"stop_reason\":\"end_turn\",\"stop_sequence\":null,\"usage\":{\"input_tokens\":${input},\"output_tokens\":${output}}}").with_content_type("application/json")
-    }
-    let body: str=""
-    anthropic_event(mut body,"message_start",",\"message\":{\"id\":\"msg_fixture_${id}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":${quoted(model)},\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":${input},\"output_tokens\":0}}")
-    anthropic_event(mut body,"content_block_start",",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}")
-    for fragment in fragments { anthropic_event(mut body,"content_block_delta",",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":${quoted(fragment)}}") }
-    anthropic_event(mut body,"content_block_stop",",\"index\":0")
-    anthropic_event(mut body,"message_delta",",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":${output}}")
-    anthropic_event(mut body,"message_stop","")
-    http.Response.text(200u16,move body).with_content_type("text/event-stream").with_header("Cache-Control","no-cache").with_header("X-Accel-Buffering","no")
-}
