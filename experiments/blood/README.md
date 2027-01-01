@@ -18,12 +18,14 @@ and [app_service.blood](https://github.com/anomalyco/blood/blob/v0.0.30/pkg/http
 Matched ordinary scripted HTTP error replies use bounded status codes and
 Retry-After with protocol-specific JSON; they consume exactly one step.
 Ordinary capability switches control APIs, streaming and tool-shaped
-synthetic inputs before step reservation. Image input remains unsupported;
-its capability is false, and explicit true is rejected at scenario load.
+synthetic inputs before step reservation. The image-input flag enables
+opaque supplied image metadata shapes in Chat, Anthropic and no-store
+Responses. This is equivalent fixture validation only: no image decoding,
+file access, URL fetching or vision model is implemented.
 Embeddings use public deterministic fixture math (not a model), accept bounded
 string batches, and never consume sequential scenario steps. Fixtures emit tool calls
 but never execute any of them. Unsupported scenario features are refused
-before binding. Keep Go for image/vision, initial
+before binding. Keep Go for initial
 reply delays, fault/hang, stored Responses and continuation, and
 Docker use until complete native parity is established. This is not a full
 replacement. No real input, credentials or provider calls are needed.
@@ -51,6 +53,7 @@ python3 embeddings_smoke.py target/llm-fixture-blood
 python3 responses_smoke.py target/llm-fixture-blood
 python3 errors_smoke.py target/llm-fixture-blood
 python3 capabilities_smoke.py target/llm-fixture-blood
+python3 images_smoke.py target/llm-fixture-blood
 ```
 
 On Windows use the executable suffix `.exe`. To compare to the unmodified
@@ -65,11 +68,13 @@ compares complete parsed JSON/SSE frames, sequence numbers and inter-frame
 timing for explicit no-store replies and incomplete reasons. The scripted
 error smoke compares exact JSON, HTTP status, Retry-After and step state.
 Capability smoke compares the snapshot, HTTP status and error code/type for
-ordinary disabled calls and confirms they leave the scenario state untouched. The Go production build and existing workflows
+ordinary disabled calls and confirms they leave the scenario state untouched.
+The opaque-image smoke compares synthetic supplied metadata in chat,
+Anthropic, Responses and function-result content; no actual images are read. The Go production build and existing workflows
 are unchanged. Both servers are run on 127.0.0.1 only by the smoke script.
 
 Verified on Linux x86_64 in the development environment:
-compiler check, zero lint findings, 9/9 native tests, both native builds,
+compiler check, zero lint findings, 10/10 native tests, both native builds,
 Go test suite and shared actual HTTP comparison. Native binary size
 1,112,472 bytes (Blood experimental native build) vs 8,719,456 bytes (Go 1.25.0
 `-trimpath`, not size-tuned). The measured functionality differs; do not

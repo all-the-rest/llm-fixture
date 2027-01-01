@@ -80,20 +80,25 @@ fn responses_enabled(root:std.json.DocNode)->bool {
     if root.get("capabilities") is .Some(c) {if c.get("responses") is .Some(v) {return v.as_bool() ?? false}}
     true
 }
-fn response_text_parts(parts:std.json.DocNode,tool_output:bool=false)->bool {
+@derive(Copy)
+struct ResponsePartOptions { tool_output:bool = false, images_enabled:bool = true }
+fn response_text_parts(parts:std.json.DocNode,opts:ResponsePartOptions)->bool {
     if !parts.is_array() {return false}
     for i in 0..parts.len() {
         let .Some(p)=parts.at(i) else {return false}
         let kind=str_field(p,"type")
-        if tool_output {if kind!="input_text" {return false}}
+        if kind=="input_image" {if !opts.images_enabled || !opaque_image_uri(str_field(p,"image_url")){return false};continue}
+        if opts.tool_output {if kind!="input_text" {return false}}
         else if kind!="text" && kind!="input_text" && kind!="output_text" {return false}
         let .Some(t)=p.get("text") else {return false}
         if !t.is_str() {return false}
     }
     true
 }
-fn responses_input_valid(req:std.json.DocNode,tools_enabled:bool=true)->bool {
-    if !tools_option_valid(req,tools_enabled){return false}
+@derive(Copy)
+struct ResponseInputOptions { tools_enabled:bool = true, images_enabled:bool = true }
+fn responses_input_valid(req:std.json.DocNode,opts:ResponseInputOptions)->bool {
+    if !tools_option_valid(req,opts.tools_enabled){return false}
     if req.get("conversation") is .Some(c) {if !c.is_null(){return false}}
     if req.get("background") is .Some(b) {if !b.is_null() && b.as_bool()!=.Some(false){return false}}
     // Explicit no-store only until continuation lifecycle is proved.
@@ -108,7 +113,7 @@ fn responses_input_valid(req:std.json.DocNode,tools_enabled:bool=true)->bool {
         let kind=str_field(p,"type")
         if kind=="reasoning" {continue}
         if kind=="function_call" || kind=="function_call_output" {
-            if !tools_enabled {return false}
+            if !opts.tools_enabled {return false}
             let id=str_field(p,"call_id")
             if id.is_empty() || id.len()>128 {return false}
             if kind=="function_call" {
@@ -118,11 +123,11 @@ fn responses_input_valid(req:std.json.DocNode,tools_enabled:bool=true)->bool {
                 if !args.root().is_object(){return false}
             } else {
                 let .Some(o)=p.get("output") else {return false}
-                if !o.is_str() && (!o.is_array() || o.len()==0 || o.len()>128 || !response_text_parts(o,true)) {return false}
+                if !o.is_str() && (!o.is_array() || o.len()==0 || o.len()>128 || !response_text_parts(o,ResponsePartOptions {tool_output:true,images_enabled:opts.images_enabled})) {return false}
             }
         } else {
             let .Some(content)=p.get("content") else {return false}
-            if !content.is_str() && !response_text_parts(content) {return false}
+            if !content.is_str() && !response_text_parts(content,ResponsePartOptions {images_enabled:opts.images_enabled}) {return false}
         }
     }
     true

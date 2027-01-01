@@ -105,7 +105,7 @@ fn validate_scenario(doc: std.json.Doc) -> bool {
     if n.get("capabilities") is .Some(c) {
         if !only(c,["embeddings","embeddingDimensions","responses","streaming","tools","imageInput","chatCompletions","anthropic"]) {return false}
         for key in ["embeddings","responses","streaming","tools","chatCompletions","anthropic"] {if c.get(key) is .Some(v) {if v.as_bool().is_none(){return false}}}
-        if c.get("imageInput") is .Some(v) {if v.as_bool()!=.Some(false){return false}}
+        if c.get("imageInput") is .Some(v) {if v.as_bool().is_none(){return false}}
         if c.get("embeddingDimensions") is .Some(v) {if v.as_u64().is_none() || int_field(c,"embeddingDimensions")>1024 {return false}}
     }
     if n.get("instance") is .Some(instance) { if !instance.is_str() { return false } }
@@ -136,7 +136,7 @@ fn validate_scenario(doc: std.json.Doc) -> bool {
     true
 }
 @derive(Copy)
-struct InputOptions { anth:bool, tools_enabled:bool = true }
+struct InputOptions { anth:bool, tools_enabled:bool = true, images_enabled:bool = true }
 fn supported_content(content:std.json.DocNode,opts:InputOptions,depth:u64=0u64)->bool {
     if depth>16 {return false}
     if content.is_str() || content.is_null() {return true}
@@ -147,6 +147,10 @@ fn supported_content(content:std.json.DocNode,opts:InputOptions,depth:u64=0u64)-
         if kind=="text" || (opts.anth && (kind=="input_text"||kind=="output_text")) {
             let .Some(value)=part.get("text") else {return false}
             if !value.is_str() {return false}
+        } else if !opts.anth && kind=="image_url" {
+            if !opts.images_enabled || !opaque_chat_image(part){return false}
+        } else if opts.anth && kind=="image" {
+            if !opts.images_enabled || !opaque_anth_image(part){return false}
         } else if opts.anth && kind=="tool_use" {
             if !opts.tools_enabled {return false}
             if str_field(part,"id").is_empty() || str_field(part,"name").is_empty() {return false}
@@ -189,11 +193,28 @@ fn matches_step(step: std.json.DocNode, req: std.json.DocNode, api: str, model: 
 
 
 fn capability(root:std.json.DocNode,key:str)->bool {
-    if key=="imageInput" {return false}
     if root.get("capabilities") is .Some(c) {if c.get(key) is .Some(v) {return v.as_bool() ?? false}}
     true
 }
 fn tools_option_valid(req:std.json.DocNode,enabled:bool)->bool {
     if req.get("tools") is .Some(t) {if !t.is_null(){if !t.is_array() || (!enabled && t.len()!=0){return false}}}
     true
+}
+
+
+// Image fields are opaque fixture metadata; never open files, decode or fetch URLs.
+fn opaque_image_uri(s:str,allow_data:bool=true)->bool {
+    s.starts_with("http://") || s.starts_with("https://") || (allow_data && s.starts_with("data:image/"))
+}
+fn opaque_chat_image(part:std.json.DocNode)->bool {
+    let .Some(image)=part.get("image_url") else {return false}
+    image.is_object() && opaque_image_uri(str_field(image,"url"))
+}
+fn opaque_anth_image(part:std.json.DocNode)->bool {
+    let .Some(src)=part.get("source") else {return false}
+    if !src.is_object(){return false}
+    let kind=str_field(src,"type")
+    if kind=="base64" {return !str_field(src,"data").is_empty()}
+    if kind=="url" {return opaque_image_uri(str_field(src,"url"),false)}
+    false
 }

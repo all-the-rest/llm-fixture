@@ -25,7 +25,7 @@ priv layer FixtureHttp(move scenario: std.json.Doc): http.App {
             1u32 => return http.Response.text(200u16,"{\"ready\":true}").with_content_type("application/json"),
             2u32 => return http.Response.json(200u16,Snapshot { consumed:current, remaining:steps.len()-current, mismatches:misses.load(std.sync.Ordering.Acquire) }),
             3u32 => return http.Response.text(200u16,"{\"object\":\"list\",\"data\":[{\"id\":${quoted(model)},\"object\":\"model\",\"created\":0,\"owned_by\":\"fixture\"}]}").with_content_type("application/json"),
-            4u32 => return http.Response.text(200u16,"{\"streaming\":${capability(root,"streaming")},\"tools\":${capability(root,"tools")},\"imageInput\":false,\"chatCompletions\":${capability(root,"chatCompletions")},\"responses\":${responses_enabled(root)},\"anthropic\":${capability(root,"anthropic")},\"embeddings\":${embedding_enabled(root)},\"embeddingDimensions\":${embedding_dim(root)}}").with_content_type("application/json"),
+            4u32 => return http.Response.text(200u16,"{\"streaming\":${capability(root,"streaming")},\"tools\":${capability(root,"tools")},\"imageInput\":${capability(root,"imageInput")},\"chatCompletions\":${capability(root,"chatCompletions")},\"responses\":${responses_enabled(root)},\"anthropic\":${capability(root,"anthropic")},\"embeddings\":${embedding_enabled(root)},\"embeddingDimensions\":${embedding_dim(root)}}").with_content_type("application/json"),
             _ => {}
         }
         let anth=req.route_id()==6u32
@@ -39,11 +39,11 @@ priv layer FixtureHttp(move scenario: std.json.Doc): http.App {
         if responses {
             if !responses_enabled(root) {return failure(400u16,"api_disabled",false)}
             if input.get("previous_response_id") is .Some(prev) {if !prev.is_null(){return failure(400u16,"unknown_previous_response",false)}}
-            if !responses_input_valid(input,capability(root,"tools")){return failure(400u16,"invalid_input",false)}
+            if !responses_input_valid(input,ResponseInputOptions {tools_enabled:capability(root,"tools"),images_enabled:capability(root,"imageInput")}){return failure(400u16,"invalid_input",false)}
         } else {
             let .Some(messages)=input.get("messages") else { return failure(400u16,"invalid_messages",anth) }
             if !messages.is_array() || messages.len()==0 { return failure(400u16,"invalid_messages",anth) }
-            if !supported_request(input,messages,InputOptions {anth,tools_enabled:capability(root,"tools")}) { return failure(400u16,if anth {"invalid_input"} else {"invalid_messages"},anth) }
+            if !supported_request(input,messages,InputOptions {anth,tools_enabled:capability(root,"tools"),images_enabled:capability(root,"imageInput")}) { return failure(400u16,if anth {"invalid_input"} else {"invalid_messages"},anth) }
         }
         let stream=false
         if input.get("stream") is .Some(value) {

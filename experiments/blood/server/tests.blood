@@ -86,7 +86,7 @@ test "synthetic capability flags reject disabled API and tool reply" {
     let disabled_tools=std.json.Doc.parse("{\"version\":1,\"model\":\"fixture\",\"capabilities\":{\"tools\":false},\"steps\":[{\"api\":\"chat\",\"name\":\"a\",\"match\":{\"/model\":\"fixture\"},\"reply\":{\"tools\":[{\"id\":\"x\",\"name\":\"lookup\",\"args\":[\"{}\"]}]}}]}")?
     assert !validate_scenario(disabled_tools)
     let unsupported=std.json.Doc.parse("{\"version\":1,\"model\":\"fixture\",\"capabilities\":{\"imageInput\":true},\"steps\":[{\"api\":\"chat\",\"name\":\"a\",\"match\":{\"/model\":\"fixture\"},\"reply\":{\"text\":[\"ok\"]}}]}")?
-    assert !validate_scenario(unsupported)
+    assert validate_scenario(unsupported)
 }
 
 test "tools disabled rejects ordinary Anthropic and Responses tool history without advancing" {
@@ -103,4 +103,17 @@ test "tools disabled rejects ordinary Anthropic and Responses tool history witho
         let snapshot=std.json.decode_bytes<Snapshot>(state.body.as_bytes())?
         assert snapshot.consumed==1 && snapshot.mismatches==0
     }
+}
+
+test "opaque image references remain inert and respect the synthetic capability" {
+    let chat=std.json.Doc.parse("[{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,AA==\"}}]")?
+    assert supported_content(chat.root(),InputOptions {anth:false})
+    assert !supported_content(chat.root(),InputOptions {anth:false,images_enabled:false})
+    let anth=std.json.Doc.parse("[{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"data\":\"AA==\"}}]")?
+    assert supported_content(anth.root(),InputOptions {anth:true})
+    assert !supported_content(anth.root(),InputOptions {anth:true,images_enabled:false})
+    let response=std.json.Doc.parse("[{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,AA==\"}]")?
+    assert response_text_parts(response.root(),ResponsePartOptions {})
+    assert !response_text_parts(response.root(),ResponsePartOptions {images_enabled:false})
+    assert !opaque_image_uri("file:fixture.png")
 }
