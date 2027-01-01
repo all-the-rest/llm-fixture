@@ -1,0 +1,63 @@
+name: Blood experimental native CLI
+on:
+  push:
+    branches: [experiment/blood-native-cli]
+    paths: ['experiments/blood/**', '.github/workflows/blood-experiment.yml']
+  pull_request:
+    paths: ['experiments/blood/**', '.github/workflows/blood-experiment.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: linux-x86_64
+            suffix: ''
+          - runner: ubuntu-24.04-arm
+            target: linux-arm64
+            suffix: ''
+          - runner: macos-15
+            target: macos-arm64
+            suffix: ''
+          - runner: windows-latest
+            target: windows-x86_64
+            suffix: '.exe'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install native linker on Linux
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-19
+          echo /usr/lib/llvm-19/bin >> "$GITHUB_PATH"
+      - name: Install pinned compiler
+        run: python experiments/blood/install_toolchain.py ${{ matrix.target }} "${{ runner.temp }}/blood-fixture"
+      - name: Verify native compiler
+        run: blood --version
+      - name: Build and verify
+        shell: bash
+        working-directory: experiments/blood
+        run: |
+          set -euo pipefail
+          blood pkg fetch
+          blood --frozen check
+          blood --frozen lint
+          blood --frozen test --engine native
+          mkdir -p target
+          blood --frozen build llm_fixture.main -o target/llm-fixture-blood-${{ matrix.target }}${{ matrix.suffix }}
+          python smoke.py target/llm-fixture-blood-${{ matrix.target }}${{ matrix.suffix }}
+          python -c "import hashlib,pathlib; p=pathlib.Path('target/llm-fixture-blood-${{ matrix.target }}${{ matrix.suffix }}'); p.with_suffix(p.suffix+'.sha256').write_text(hashlib.sha256(p.read_bytes()).hexdigest()+'  '+p.name+'\n')"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: llm-fixture-blood-${{ matrix.target }}
+          path: experiments/blood/target/llm-fixture-blood-${{ matrix.target }}*
+          if-no-files-found: error

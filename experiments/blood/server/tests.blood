@@ -1,0 +1,45 @@
+namespace llm_fixture
+
+const SCENARIO: str = "{\"version\":1,\"model\":\"fixture\",\"steps\":[{\"api\":\"chat\",\"name\":\"a\",\"match\":{\"/messages/0/content\":\"hello\"},\"reply\":{\"text\":[\"first \",\"answer\"],\"usage\":{\"prompt\":4,\"completion\":3}}},{\"api\":\"anthropic\",\"name\":\"b\",\"match\":{\"/messages/0/content/0/text\":\"again\"},\"reply\":{\"text\":[\"second \",\"answer\"]}}]}"
+test "nested pointer semantic matching" {
+    let a=std.json.Doc.parse("{\"outer\":[{\"a\":1.0,\"b\":null}]}")?
+    let b=std.json.Doc.parse("{\"b\":null,\"a\":1.0}")?
+    let c=std.json.Doc.parse("1")?
+    let d=std.json.Doc.parse("null")?
+    assert pointer_matches(a.root(),"/outer/0",b.root())
+    assert !pointer_matches(a.root(),"/outer/0/a",c.root())
+    assert pointer_matches(a.root(),"/outer/0/b",d.root())
+    assert !pointer_matches(a.root(),"/outer/0/missing",d.root())
+}
+test "ordinary OpenAI and Anthropic requests share deterministic state" {
+    let scenario=std.json.Doc.parse(SCENARIO)?
+    assert validate_scenario(scenario)
+    provide { FixtureHttp(move scenario) } {
+        let a=http.call(http.Method.Post,"/v1/chat/completions","Content-Type: application/json\r\n","{\"model\":\"fixture\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}]}")
+        assert a.status==200u16
+        let text=std.bytes.to_str(a.body.as_bytes())?
+        assert text.contains("first answer")
+        let b=http.call(http.Method.Post,"/v1/messages","Content-Type: application/json\r\n","{\"model\":\"fixture\",\"stream\":true,\"max_tokens\":10,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"again\"}]}]}")
+        assert b.status==200u16
+        let body=std.bytes.to_str(b.body.as_bytes())?
+        assert body.contains("event: message_start")
+        assert body.contains("second ") && body.contains("event: message_stop")
+        let state=http.call(http.Method.Get,"/_fixture/state")
+        let snapshot=std.json.decode_bytes<Snapshot>(state.body.as_bytes())?
+        assert snapshot.consumed==2 && snapshot.remaining==0 && snapshot.mismatches==0
+    }
+}
+
+test "unsupported scenarios are not silently accepted" {
+    let bad=std.json.Doc.parse("{\"version\":1,\"model\":\"fixture\",\"steps\":[{\"name\":\"a\",\"match\":{\"/model\":\"fixture\"},\"reply\":{\"text\":[\"no\"],\"fault\":\"eof\"}}]}")?
+    assert !validate_scenario(bad)
+    assert !valid_pointer("/a~2b")
+    assert valid_pointer("/a~0b~1c")
+}
+
+test "present optional scenario fields must have the declared type" {
+    let bad_instance=std.json.Doc.parse("{\"version\":1,\"model\":\"fixture\",\"instance\":false,\"steps\":[{\"name\":\"a\",\"match\":{\"/model\":\"fixture\"},\"reply\":{\"text\":[\"ok\"]}}]}")?
+    assert !validate_scenario(bad_instance)
+    let bad_api=std.json.Doc.parse("{\"version\":1,\"model\":\"fixture\",\"steps\":[{\"api\":false,\"name\":\"a\",\"match\":{\"/model\":\"fixture\"},\"reply\":{\"text\":[\"ok\"]}}]}")?
+    assert !validate_scenario(bad_api)
+}

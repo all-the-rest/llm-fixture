@@ -1,0 +1,108 @@
+namespace llm_fixture
+fn str_field(n: std.json.DocNode, key: str, fallback: str = "") -> str {
+    if n.get(key) is .Some(x) { return x.as_str() ?? fallback.clone() }
+    fallback.clone()
+}
+fn int_field(n: std.json.DocNode, key: str, fallback: u64 = 0u64) -> u64 {
+    if n.get(key) is .Some(x) { return x.as_u64() ?? fallback }
+    fallback
+}
+fn only(n: std.json.DocNode, permitted: Vec<str>) -> bool {
+    if !n.is_object() { return false }
+    let fields = n.fields()
+    while fields.next(n) is .Some(field) {
+        let key = field.key_str()
+        let found = for name in permitted { if name==key { break true } } else { false }
+        if !found { return false }
+    }
+    true
+}
+fn text_parts(reply: std.json.DocNode) -> Vec<str> {
+    let parts = Vec.new<str>()
+    if reply.get("text") is .Some(items) {
+        for i in 0..items.len() {
+            if items.at(i) is .Some(item) { if item.as_str() is .Some(s) { parts.push(move s) } }
+        }
+    }
+    parts
+}
+fn validate_scenario(doc: std.json.Doc) -> bool {
+    let n=doc.root()
+    if !only(n,["version","model","instance","steps"]) { return false }
+    if n.get("instance") is .Some(instance) { if !instance.is_str() { return false } }
+    let model=str_field(n,"model")
+    if int_field(n,"version") != 1 || model.is_empty() || model.len()>128 { return false }
+    let .Some(steps)=n.get("steps") else { return false }
+    if !steps.is_array() || steps.len()==0 || steps.len()>1024 { return false }
+    let names=Set.new<str>()
+    for i in 0..steps.len() {
+        let .Some(step)=steps.at(i) else { return false }
+        if !only(step,["api","name","match","reply"]) { return false }
+        let name=str_field(step,"name")
+        if step.get("api") is .Some(api_value) { if !api_value.is_str() { return false } }
+        let api=str_field(step,"api")
+        if name.is_empty() || name.len()>128 || !names.insert(name) || (api!="" && api!="chat" && api!="anthropic") { return false }
+        let .Some(pred)=step.get("match") else { return false }
+        if !pred.is_object() || pred.len()==0 { return false }
+        let fields=pred.fields()
+        while fields.next(pred) is .Some(field) {
+            let p=field.key_str()
+            if !valid_pointer(p) { return false }
+        }
+        let .Some(reply)=step.get("reply") else { return false }
+        if !only(reply,["text","usage"]) { return false }
+        let .Some(text)=reply.get("text") else { return false }
+        if !text.is_array() || text.len()==0 || text.len()>128 { return false }
+        for j in 0..text.len() {
+            let .Some(fragment)=text.at(j) else { return false }
+            if !fragment.is_str() { return false }
+        }
+        if reply.get("usage") is .Some(u) {
+            if !only(u,["prompt","completion"]) { return false }
+            let .Some(p)=u.get("prompt") else { return false }
+            let .Some(c)=u.get("completion") else { return false }
+            if p.as_u64().is_none() || c.as_u64().is_none() || int_field(u,"prompt")>10000000 || int_field(u,"completion")>10000000 { return false }
+        }
+    }
+    true
+}
+fn supported_text(content:std.json.DocNode)->bool {
+    if content.is_str() { return true }
+    if !content.is_array() || content.len()==0 { return false }
+    for i in 0..content.len() {
+        let .Some(part)=content.at(i) else { return false }
+        if str_field(part,"type")!="text" { return false }
+        let .Some(value)=part.get("text") else { return false }
+        if !value.is_str() { return false }
+    }
+    true
+}
+fn supported_request(input:std.json.DocNode,messages:std.json.DocNode)->bool {
+    if input.get("tools") is .Some(tools) {
+        if !tools.is_array() || tools.len()!=0 { return false }
+    }
+    if input.get("tool_choice") is .Some(choice) {
+        if choice.as_str()!=.Some("none") { return false }
+    }
+    for i in 0..messages.len() {
+        let .Some(msg)=messages.at(i) else { return false }
+        let role=str_field(msg,"role")
+        if role!="system" && role!="developer" && role!="user" && role!="assistant" { return false }
+        if msg.get("tool_calls").is_some() || msg.get("tool_call_id").is_some() { return false }
+        let .Some(content)=msg.get("content") else { return false }
+        if !supported_text(content) { return false }
+    }
+    if input.get("system") is .Some(system) { if !supported_text(system) { return false } }
+    true
+}
+fn matches_step(step: std.json.DocNode, req: std.json.DocNode, api: str, model: str) -> bool {
+    if str_field(req,"model")!=model { return false }
+    let allowed=str_field(step,"api")
+    if allowed!="" && allowed!=api { return false }
+    let .Some(pred)=step.get("match") else { return false }
+    let fields=pred.fields()
+    while fields.next(pred) is .Some(field) {
+        if !pointer_matches(req,field.key_str(),field.value) { return false }
+    }
+    true
+}

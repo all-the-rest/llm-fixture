@@ -1,0 +1,99 @@
+namespace llm_fixture
+
+@derive(Copy, std.Json)
+struct Snapshot { consumed: u64, remaining: u64, mismatches: u64 }
+priv layer FixtureHttp(move scenario: std.json.Doc): http.App {
+    let next: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let misses: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get,"/readyz",1u32)?
+        b.add(http.Method.Get,"/_fixture/state",2u32)?
+        b.add(http.Method.Get,"/v1/models",3u32)?
+        b.add(http.Method.Get,"/_fixture/capabilities",4u32)?
+        b.add(http.Method.Post,"/v1/chat/completions",5u32)?
+        b.add(http.Method.Post,"/v1/messages",6u32)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(res) { return res }
+        let root=scenario.root()
+        let .Some(steps)=root.get("steps") else { return http.Response.status(500u16) }
+        let model=str_field(root,"model")
+        let current=next.load(std.sync.Ordering.Acquire)
+        match req.route_id() {
+            1u32 => return http.Response.text(200u16,"{\"ready\":true}").with_content_type("application/json"),
+            2u32 => return http.Response.json(200u16,Snapshot { consumed:current, remaining:steps.len()-current, mismatches:misses.load(std.sync.Ordering.Acquire) }),
+            3u32 => return http.Response.text(200u16,"{\"object\":\"list\",\"data\":[{\"id\":${quoted(model)},\"object\":\"model\",\"created\":0,\"owned_by\":\"fixture\"}]}").with_content_type("application/json"),
+            4u32 => return http.Response.text(200u16,"{\"streaming\":false,\"bufferedSse\":true,\"tools\":false,\"imageInput\":false,\"chatCompletions\":true,\"responses\":false,\"anthropic\":true,\"embeddings\":false}").with_content_type("application/json"),
+            _ => {}
+        }
+        let anth=req.route_id()==6u32
+        if req.body_bytes().len()>1048576 { return failure(413u16,"body_limit",anth) }
+        let doc=std.json.Doc.parse_bytes(req.body_bytes()) catch { std.json.Bad { .. } => return failure(400u16,"invalid_json",anth) }
+        let input=doc.root()
+        if !input.is_object() { return failure(400u16,"invalid_json",anth) }
+        let .Some(messages)=input.get("messages") else { return failure(400u16,"invalid_messages",anth) }
+        if !messages.is_array() || messages.len()==0 { return failure(400u16,"invalid_messages",anth) }
+        if !supported_request(input,messages) { return failure(400u16,"unsupported_input",anth) }
+        let stream=false
+        if input.get("stream") is .Some(value) {
+            let .Some(flag)=value.as_bool() else { return failure(400u16,"invalid_input",anth) }
+            stream=flag
+        }
+        if anth {
+            let max=int_field(input,"max_tokens")
+            if max==0 || max>10000000 { return failure(400u16,"invalid_input",anth) }
+        }
+        let api=if anth { "anthropic" } else { "chat" }
+        let matched=false
+        if steps.at(current) is .Some(step) { matched=matches_step(step,input,api,model) }
+        if !matched {
+            let _=misses.fetch_add(1u64,std.sync.Ordering.AcqRel)
+            return failure(409u16,"scenario_mismatch",anth)
+        }
+        let .Some(step)=steps.at(current) else { return failure(409u16,"scenario_mismatch",anth) }
+        let .Some(reply)=step.get("reply") else { return http.Response.status(500u16) }
+        let fragments=text_parts(reply)
+        let prompt=0u64
+        let completion=0u64
+        if reply.get("usage") is .Some(usage) { prompt=int_field(usage,"prompt"); completion=int_field(usage,"completion") }
+        let include=false
+        if input.get("stream_options") is .Some(options) { if options.get("include_usage") is .Some(flag) { include=flag.as_bool() ?? false } }
+        let (_,reserved)=next.compare_exchange(current,current+1,std.sync.Ordering.AcqRel,std.sync.Ordering.Acquire)
+        if !reserved {
+            let _=misses.fetch_add(1u64,std.sync.Ordering.AcqRel)
+            return failure(409u16,"scenario_mismatch",anth)
+        }
+        if anth { anthropic_reply(model,current+1,fragments,prompt,completion,stream) }
+        else { chat_reply(model,current+1,fragments,prompt,completion,ChatOptions {stream:stream,include_usage:include}) }
+    }
+}
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let args=std.os.args()
+    if args.len()!=2 && args.len()!=4 { return 2u8 }
+    let file: str=""
+    let port=8080u16
+    for i in 0..(args.len()/2) {
+        let key=args[2*i]
+        let value=args[2*i+1]
+        if key=="-scenario" && file.is_empty() { file=value.clone() }
+        else if key=="-listen" {
+            let parts=std.text.split(value,":")
+            if parts.len()!=2 || parts[0]!="127.0.0.1" { return 2u8 }
+            port=std.num.parse_u16(parts[1]) catch { std.Malformed { .. } | std.Overflow { .. } => return 2u8 }
+            if port==0 { return 2u8 }
+        } else { return 2u8 }
+    }
+    if file.is_empty() { return 2u8 }
+    let bytes=std.sys.Fs.read_regular_bounded_nofollow(file,1048576) catch { std.sys.IoError { .. } => return 2u8 }
+    let scenario=std.json.Doc.parse_bytes(bytes.view_of()) catch { std.json.Bad { .. } => return 2u8 }
+    if !validate_scenario(scenario) { return 2u8 }
+    provide { FixtureHttp(move scenario) } {
+        http.serve(port) catch {
+            std.sys.IoError { .. } | http.RouteConflict.Duplicate { .. } |
+            http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } |
+            http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } |
+            http.RouteConflict.BacktrackLimitExceeded { .. } => return 1u8
+        }
+    }
+    0u8
+}
