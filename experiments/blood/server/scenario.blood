@@ -103,9 +103,9 @@ fn validate_scenario(doc: std.json.Doc) -> bool {
     let n=doc.root()
     if !only(n,["version","model","instance","steps","capabilities"]) { return false }
     if n.get("capabilities") is .Some(c) {
-        if !only(c,["embeddings","embeddingDimensions","responses"]) {return false}
-        if c.get("responses") is .Some(v) {if v.as_bool().is_none() {return false}}
-        if c.get("embeddings") is .Some(v) {if v.as_bool().is_none() {return false}}
+        if !only(c,["embeddings","embeddingDimensions","responses","streaming","tools","imageInput","chatCompletions","anthropic"]) {return false}
+        for key in ["embeddings","responses","streaming","tools","chatCompletions","anthropic"] {if c.get(key) is .Some(v) {if v.as_bool().is_none(){return false}}}
+        if c.get("imageInput") is .Some(v) {if v.as_bool()!=.Some(false){return false}}
         if c.get("embeddingDimensions") is .Some(v) {if v.as_u64().is_none() || int_field(c,"embeddingDimensions")>1024 {return false}}
     }
     if n.get("instance") is .Some(instance) { if !instance.is_str() { return false } }
@@ -121,7 +121,7 @@ fn validate_scenario(doc: std.json.Doc) -> bool {
         if step.get("api") is .Some(api_value) { if !api_value.is_str() { return false } }
         let api=str_field(step,"api")
         if name.is_empty() || name.len()>128 || !names.insert(name) || (api!="" && api!="chat" && api!="anthropic" && api!="responses") { return false }
-        if api=="responses" && !responses_enabled(n) {return false}
+        if (api=="responses" && !capability(n,"responses")) || (api=="chat" && !capability(n,"chatCompletions")) || (api=="anthropic" && !capability(n,"anthropic")) {return false}
         let .Some(pred)=step.get("match") else { return false }
         if !pred.is_object() || pred.len()==0 { return false }
         let fields=pred.fields()
@@ -131,42 +131,48 @@ fn validate_scenario(doc: std.json.Doc) -> bool {
         }
         let .Some(reply)=step.get("reply") else { return false }
         if !valid_reply_plan(reply) { return false }
+        if !capability(n,"tools") {if reply.get("tools") is .Some(t) {if t.len()!=0 {return false}}}
     }
     true
 }
-fn supported_content(content:std.json.DocNode,anth:bool,depth:u64=0u64)->bool {
+@derive(Copy)
+struct InputOptions { anth:bool, tools_enabled:bool = true }
+fn supported_content(content:std.json.DocNode,opts:InputOptions,depth:u64=0u64)->bool {
     if depth>16 {return false}
     if content.is_str() || content.is_null() {return true}
     if !content.is_array() {return false}
     for i in 0..content.len() {
         let .Some(part)=content.at(i) else {return false}
         let kind=str_field(part,"type")
-        if kind=="text" || (anth && (kind=="input_text"||kind=="output_text")) {
+        if kind=="text" || (opts.anth && (kind=="input_text"||kind=="output_text")) {
             let .Some(value)=part.get("text") else {return false}
             if !value.is_str() {return false}
-        } else if anth && kind=="tool_use" {
+        } else if opts.anth && kind=="tool_use" {
+            if !opts.tools_enabled {return false}
             if str_field(part,"id").is_empty() || str_field(part,"name").is_empty() {return false}
             let .Some(input)=part.get("input") else {return false}
             if !input.is_object() {return false}
-        } else if anth && kind=="tool_result" {
+        } else if opts.anth && kind=="tool_result" {
+            if !opts.tools_enabled {return false}
             if str_field(part,"tool_use_id").is_empty() {return false}
-            if part.get("content") is .Some(value) {if !supported_content(value,anth,depth+1) {return false}}
-        } else if anth && kind=="thinking" { }
+            if part.get("content") is .Some(value) {if !supported_content(value,opts,depth+1) {return false}}
+        } else if opts.anth && kind=="thinking" { }
         else {return false}
     }
     true
 }
-fn supported_request(input:std.json.DocNode,messages:std.json.DocNode,anth:bool)->bool {
-    if input.get("tools") is .Some(tools) {if !tools.is_null()&&!tools.is_array(){return false}}
+fn supported_request(input:std.json.DocNode,messages:std.json.DocNode,opts:InputOptions)->bool {
+    if !tools_option_valid(input,opts.tools_enabled){return false}
     for i in 0..messages.len() {
         let .Some(msg)=messages.at(i) else {return false}
         let role=str_field(msg,"role")
-        if anth {if role!="user"&&role!="assistant" {return false}}
+        if opts.anth {if role!="user"&&role!="assistant" {return false}}
         else {if role.is_empty(){return false}}
-        if msg.get("content") is .Some(content) {if !supported_content(content,anth){return false}; if anth && content.is_null(){return false}}
-        else if anth {return false}
+        if !opts.anth && !opts.tools_enabled {if role=="tool" {return false}; if msg.get("tool_calls") is .Some(v) {if !v.is_null(){return false}}}
+        if msg.get("content") is .Some(content) {if !supported_content(content,opts){return false}; if opts.anth && content.is_null(){return false}}
+        else if opts.anth {return false}
     }
-    if input.get("system") is .Some(system) {if !supported_content(system,anth){return false}}
+    if input.get("system") is .Some(system) {if !supported_content(system,opts){return false}}
     true
 }
 fn matches_step(step: std.json.DocNode, req: std.json.DocNode, api: str, model: str) -> bool {
@@ -178,5 +184,16 @@ fn matches_step(step: std.json.DocNode, req: std.json.DocNode, api: str, model: 
     while fields.next(pred) is .Some(field) {
         if !pointer_matches(req,field.key_str(),field.value) { return false }
     }
+    true
+}
+
+
+fn capability(root:std.json.DocNode,key:str)->bool {
+    if key=="imageInput" {return false}
+    if root.get("capabilities") is .Some(c) {if c.get(key) is .Some(v) {return v.as_bool() ?? false}}
+    true
+}
+fn tools_option_valid(req:std.json.DocNode,enabled:bool)->bool {
+    if req.get("tools") is .Some(t) {if !t.is_null(){if !t.is_array() || (!enabled && t.len()!=0){return false}}}
     true
 }

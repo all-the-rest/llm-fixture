@@ -77,3 +77,30 @@ test "scripted HTTP error reply fields are bounded and exclusive" {
     assert !valid_reply_plan(b.root()) && !valid_reply_plan(c.root())
     assert !valid_reply_plan(d.root()) && !valid_reply_plan(e.root())
 }
+
+test "synthetic capability flags reject disabled API and tool reply" {
+    let ordinary=std.json.Doc.parse("{\"version\":1,\"model\":\"fixture\",\"capabilities\":{\"streaming\":false,\"tools\":false,\"imageInput\":false,\"responses\":false,\"anthropic\":false,\"embeddings\":false,\"chatCompletions\":true},\"steps\":[{\"api\":\"chat\",\"name\":\"a\",\"match\":{\"/model\":\"fixture\"},\"reply\":{\"text\":[\"ok\"]}}]}")?
+    assert validate_scenario(ordinary)
+    let disabled=std.json.Doc.parse("{\"version\":1,\"model\":\"fixture\",\"capabilities\":{\"anthropic\":false},\"steps\":[{\"api\":\"anthropic\",\"name\":\"a\",\"match\":{\"/model\":\"fixture\"},\"reply\":{\"text\":[\"ok\"]}}]}")?
+    assert !validate_scenario(disabled)
+    let disabled_tools=std.json.Doc.parse("{\"version\":1,\"model\":\"fixture\",\"capabilities\":{\"tools\":false},\"steps\":[{\"api\":\"chat\",\"name\":\"a\",\"match\":{\"/model\":\"fixture\"},\"reply\":{\"tools\":[{\"id\":\"x\",\"name\":\"lookup\",\"args\":[\"{}\"]}]}}]}")?
+    assert !validate_scenario(disabled_tools)
+    let unsupported=std.json.Doc.parse("{\"version\":1,\"model\":\"fixture\",\"capabilities\":{\"imageInput\":true},\"steps\":[{\"api\":\"chat\",\"name\":\"a\",\"match\":{\"/model\":\"fixture\"},\"reply\":{\"text\":[\"ok\"]}}]}")?
+    assert !validate_scenario(unsupported)
+}
+
+test "tools disabled rejects ordinary Anthropic and Responses tool history without advancing" {
+    let scenario=std.json.Doc.parse("{\"version\":1,\"model\":\"fixture\",\"capabilities\":{\"tools\":false},\"steps\":[{\"api\":\"responses\",\"name\":\"a\",\"match\":{\"/input\":\"Hello\"},\"reply\":{\"text\":[\"ok\"]}}]}")?
+    assert validate_scenario(scenario)
+    provide {FixtureHttp(move scenario)} {
+        let anth=http.call(http.Method.Post,"/v1/messages","Content-Type: application/json\r\n","{\"model\":\"fixture\",\"max_tokens\":4,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"x\",\"content\":\"hello\"}]}]}")
+        assert anth.status==400u16
+        let rejected=http.call(http.Method.Post,"/v1/responses","Content-Type: application/json\r\n","{\"model\":\"fixture\",\"store\":false,\"input\":[{\"type\":\"function_call_output\",\"call_id\":\"x\",\"output\":\"hello\"}]}")
+        assert rejected.status==400u16
+        let result=http.call(http.Method.Post,"/v1/responses","Content-Type: application/json\r\n","{\"model\":\"fixture\",\"input\":\"Hello\",\"store\":false}")
+        assert result.status==200u16
+        let state=http.call(http.Method.Get,"/_fixture/state")
+        let snapshot=std.json.decode_bytes<Snapshot>(state.body.as_bytes())?
+        assert snapshot.consumed==1 && snapshot.mismatches==0
+    }
+}

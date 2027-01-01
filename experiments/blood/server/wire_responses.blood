@@ -92,10 +92,10 @@ fn response_text_parts(parts:std.json.DocNode,tool_output:bool=false)->bool {
     }
     true
 }
-fn responses_input_valid(req:std.json.DocNode)->bool {
-    if req.get("tools") is .Some(t) {if !t.is_null() && !t.is_array(){return false}}
+fn responses_input_valid(req:std.json.DocNode,tools_enabled:bool=true)->bool {
+    if !tools_option_valid(req,tools_enabled){return false}
     if req.get("conversation") is .Some(c) {if !c.is_null(){return false}}
-    if req.get("background") is .Some(b) {if b.as_bool() == .Some(true){return false}}
+    if req.get("background") is .Some(b) {if !b.is_null() && b.as_bool()!=.Some(false){return false}}
     // Explicit no-store only until continuation lifecycle is proved.
     let .Some(store)=req.get("store") else {return false}
     if store.as_bool() != .Some(false) {return false}
@@ -108,6 +108,7 @@ fn responses_input_valid(req:std.json.DocNode)->bool {
         let kind=str_field(p,"type")
         if kind=="reasoning" {continue}
         if kind=="function_call" || kind=="function_call_output" {
+            if !tools_enabled {return false}
             let id=str_field(p,"call_id")
             if id.is_empty() || id.len()>128 {return false}
             if kind=="function_call" {
