@@ -93,7 +93,12 @@ fn reply_plan(reply:std.json.DocNode)->ReplyPlan {
 }
 fn validate_scenario(doc: std.json.Doc) -> bool {
     let n=doc.root()
-    if !only(n,["version","model","instance","steps"]) { return false }
+    if !only(n,["version","model","instance","steps","capabilities"]) { return false }
+    if n.get("capabilities") is .Some(c) {
+        if !only(c,["embeddings","embeddingDimensions"]) {return false}
+        if c.get("embeddings") is .Some(v) {if v.as_bool().is_none() {return false}}
+        if c.get("embeddingDimensions") is .Some(v) {if v.as_u64().is_none() || int_field(c,"embeddingDimensions")>1024 {return false}}
+    }
     if n.get("instance") is .Some(instance) { if !instance.is_str() { return false } }
     let model=str_field(n,"model")
     if int_field(n,"version") != 1 || model.is_empty() || model.len()>128 { return false }

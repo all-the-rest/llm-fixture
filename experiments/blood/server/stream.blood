@@ -12,7 +12,7 @@ priv layer Progressive: http.Exchange needs { http.App, std.sys.Clock } {
     let flights: std.sync.Shared<std.sync.Mutex<Map<u64,OutputFlight>>> = std.sync.Shared.new_mutex<Map<u64,OutputFlight>>(Map.new<u64,OutputFlight>())
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        if (meta.route_id==5u32 || meta.route_id==6u32) && flights.with_mutex(|mut xs| xs.len())>=16 {
+        if (meta.route_id==5u32 || meta.route_id==6u32 || meta.route_id==7u32) && flights.with_mutex(|mut xs| xs.len())>=16 {
             return http.Outcome.Reply(failure(503u16,"capacity",meta.route_id==6u32))
         }
         let response=http.App.handle(mut req)

@@ -43,3 +43,9 @@ test "present optional scenario fields must have the declared type" {
     let bad_api=std.json.Doc.parse("{\"version\":1,\"model\":\"fixture\",\"steps\":[{\"api\":false,\"name\":\"a\",\"match\":{\"/model\":\"fixture\"},\"reply\":{\"text\":[\"ok\"]}}]}")?
     assert !validate_scenario(bad_api)
 }
+
+test "fixture vector uses stable public reference bits" {
+    assert fixture_vector_base64(fixture_vector("same",8u64))=="vBpev15ear74uhq/PnksPkVjSD+lng0+HarQPpESOb0="
+    assert fixture_vector_base64(fixture_vector("different",8u64))=="1WWFvmBUcz+dLWW8++VAP9t8WL8Omg2/knFdPzqjEb8="
+    assert fixture_vector_base64(fixture_vector("Grüße",8u64))=="WGEqP0NHWL/Itlw/S29PvqNCTD8UlgK/MoBAP2BqkL4="
+}

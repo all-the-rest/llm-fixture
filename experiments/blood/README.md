@@ -4,10 +4,12 @@ This isolated experiment is **not** a replacement for the existing Go image.
 It implements ordinary synthetic OpenAI Chat Completions and Anthropic
 Messages with JSON, progressive chunked SSE (including bounded chunk delays),
 thinking/reasoning, tool-call argument fragments, finish/stop reasons, token
-usage, readiness, models and deterministic state. Fixtures emit tool calls
+usage, readiness, models, deterministic float/base64 embeddings and state.
+Embeddings use public deterministic fixture math (not a model), accept bounded
+string batches, and never consume sequential scenario steps. Fixtures emit tool calls
 but never execute any of them. Unsupported scenario features are refused
-before binding. Keep Go for image/vision, capabilities configuration, initial
-reply delays, fault/hang, scripted HTTP errors, Responses, embeddings and
+before binding. Keep Go for image/vision, broader capabilities configuration, initial
+reply delays, fault/hang, scripted HTTP errors, Responses and
 Docker use until complete native parity is established. This is not a full
 replacement. No real input, credentials or provider calls are needed.
 
@@ -30,6 +32,7 @@ blood --frozen build llm_fixture.main -o target/llm-fixture-blood
 python3 smoke.py target/llm-fixture-blood
 python3 tools_smoke.py target/llm-fixture-blood
 python3 anthropic_tools_smoke.py target/llm-fixture-blood
+python3 embeddings_smoke.py target/llm-fixture-blood
 ```
 
 On Windows use the executable suffix `.exe`. To compare to the unmodified
@@ -37,13 +40,15 @@ Go server, build Go 1.25 in the repository root with
 `go build -trimpath -o /tmp/llm-fixture-go .` (use a suitable platform path),
 then pass the reference binary as the second argument to each smoke script.
 These compare ordinary text, usage, parsed SSE frames, follow-up, final
-state, and real inter-frame timing for both scripted tool protocols. The Go production build and existing workflows
+state, and real inter-frame timing for both scripted tool protocols. The
+embedding smoke compares exact float32 bits and Base64, UTF-8 input,
+configured dimensions, ordinary invalid parameters and unchanged step state. The Go production build and existing workflows
 are unchanged. Both servers are run on 127.0.0.1 only by the smoke script.
 
 Verified on Linux x86_64 in the development environment:
-compiler check, zero lint findings, 4/4 native tests, both native builds,
+compiler check, zero lint findings, 5/5 native tests, both native builds,
 Go test suite and shared actual HTTP comparison. Native binary size
-1,022,360 bytes (Blood progressive native build) vs 8,719,456 bytes (Go 1.25.0
+1,067,416 bytes (Blood progressive/embedding native build) vs 8,719,456 bytes (Go 1.25.0
 `-trimpath`, not size-tuned). The measured functionality differs; do not
 interpret this as a full-parity or optimized size comparison.
 
