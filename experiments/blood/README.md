@@ -108,3 +108,42 @@ The intended eventual release matrix is Linux x86_64 and ARM64, macOS ARM64,
 and Windows x86_64; compiler availability is not proof of HTTP runtime
 support on that platform. Only successfully built/smoked target artifacts
 should be published. Intel macOS lacks a pinned official compiler archive.
+
+## Pinned consumer wire comparison
+
+The optional `consumer_wire_smoke.py` compares the actual Blood and Go
+executables against the unchanged synthetic scenario corpus from Hans v0.21.0
+(commit `52989e5369e5343ed91fb7ced0e12f2abb30b35f`) and the single-step
+scenario defined in OpenChat commit
+`591209da83f77ab64d2c22386e9a7ecbe8ace0e8`. Supply the three local
+source files from those checkouts and the two already built executables:
+
+```sh
+python3 consumer_wire_smoke.py \
+  --hans-openai /path/to/hans/tests/fixtures/llm-fixture/openai.json \
+  --hans-anthropic /path/to/hans/tests/fixtures/llm-fixture/anthropic.json \
+  --openchat-run /path/to/openchat/deploy/test/llm-fixture/run.sh \
+  --blood target/llm-fixture-blood --go /tmp/llm-fixture-go
+```
+
+The source SHA-256 values are pinned in the smoke script; altered sources
+are refused. It never executes the OpenChat shell script, fetches URLs,
+decodes image payloads or executes tool calls. Each server runs only on
+loopback, with proxy redirects disabled, and is terminated after its test.
+The request shapes reconstruct the exact pinned match predicates, filling
+unspecified fields with inert synthetic placeholders. The two Hans stream
+calls whose match predicates omit the stream flag are marked as streaming
+in the test. Every step must be consumed exactly once, with zero mismatches;
+HTTP status, media type, Retry-After, and parsed JSON/SSE frames (including
+terminal markers where applicable) must agree. On Linux x86_64 the initial
+comparison passed 16/16 Hans steps per provider and 1/1 OpenChat step per
+provider (34 total).
+
+This tests fixture wire compatibility, **not** the unchanged Hans Rust
+adapter/session test or the OpenChat cross-process BFF test. In particular,
+it does not verify how those real clients consume stream events, persist
+messages, or handle tool results. Their existing isolated Docker pipelines
+still pin the Go fixture and must be run independently against a candidate
+replacement before claiming consumer integration parity. This smoke also
+does not exercise the known unsupported stored Responses, initial delay
+or hang/cancellation contracts.
