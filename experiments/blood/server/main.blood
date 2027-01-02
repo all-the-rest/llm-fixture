@@ -2,7 +2,7 @@ namespace llm_fixture
 
 @derive(Copy, std.Json)
 struct Snapshot { consumed: u64, remaining: u64, mismatches: u64 }
-priv layer FixtureHttp(move scenario: std.json.Doc): http.App {
+priv layer FixtureHttp(move scenario: std.json.Doc): http.App needs { Completed } {
     let next: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
     let misses: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -14,10 +14,15 @@ priv layer FixtureHttp(move scenario: std.json.Doc): http.App {
         b.add(http.Method.Post,"/v1/messages",6u32)?
         b.add(http.Method.Post,"/v1/embeddings",7u32)?
         b.add(http.Method.Post,"/v1/responses",8u32)?
-        b.add(http.Method.Post,"/v1/systemone",9u32)?
+        if decision_enabled(scenario.root()) { b.add(http.Method.Post,"/v1/systemone",9u32)? }
     }
     fn handle(mut req: http.Request) -> http.Response {
-        if http.unmatched_response(req) is .Some(res) { return res }
+        if http.unmatched_response(req) is .Some(res) {
+            let wrong=res.status==405u16
+            let reply=http.Response.text(res.status,if wrong {"Method Not Allowed\n"} else {"404 page not found\n"}).with_header("X-Content-Type-Options","nosniff")
+            if wrong { return reply.with_header("Allow",res.header("Allow") ?? "") }
+            return reply
+        }
         let root=scenario.root()
         let .Some(steps)=root.get("steps") else { return http.Response.status(500u16) }
         let model=str_field(root,"model")
@@ -32,43 +37,61 @@ priv layer FixtureHttp(move scenario: std.json.Doc): http.App {
         let anth=req.route_id()==6u32
         let responses=req.route_id()==8u32
         let decision=req.route_id()==9u32
-        if decision && !decision_enabled(root) {return failure(400u16,"api_disabled",false)}
-        if (req.route_id()==5u32 && !capability(root,"chatCompletions")) || (anth && !capability(root,"anthropic")) || (responses && !responses_enabled(root)) || (req.route_id()==7u32 && !embedding_enabled(root)) {return failure(400u16,"api_disabled",anth)}
+        if (req.route_id()==5u32 && !capability(root,"chatCompletions")) || (anth && !capability(root,"anthropic")) || (responses && !responses_enabled(root)) || (req.route_id()==7u32 && !embedding_enabled(root)) {return failure(400u16,"api_disabled",anth,if anth {"messages disabled"} else if responses {"responses disabled"} else if req.route_id()==7u32 {"embeddings disabled"} else {"chat completions disabled"})}
         if req.body_bytes().len()>1048576 { return failure(413u16,"body_limit",anth) }
         let doc=std.json.Doc.parse_bytes(req.body_bytes()) catch { std.json.Bad { .. } => return failure(400u16,"invalid_json",anth) }
         let input=doc.root()
         if !input.is_object() { return failure(400u16,"invalid_json",anth) }
         if req.route_id()==7u32 { return embedding_reply(root,input,model) }
-        if decision { if !valid_decision_input(input) {return failure(400u16,"invalid_input",false)} }
-        else if responses {
-            if !responses_enabled(root) {return failure(400u16,"api_disabled",false)}
-            if input.get("previous_response_id") is .Some(prev) {if !prev.is_null(){return failure(400u16,"unknown_previous_response",false)}}
-            if !responses_input_valid(input,ResponseInputOptions {tools_enabled:capability(root,"tools"),images_enabled:capability(root,"imageInput")}){return failure(400u16,"invalid_input",false)}
-        } else {
-            let .Some(messages)=input.get("messages") else { return failure(400u16,"invalid_messages",anth) }
-            if !messages.is_array() || messages.len()==0 { return failure(400u16,"invalid_messages",anth) }
-            if !supported_request(input,messages,InputOptions {anth,tools_enabled:capability(root,"tools"),images_enabled:capability(root,"imageInput")}) { return failure(400u16,if anth {"invalid_input"} else {"invalid_messages"},anth) }
-        }
         let stream=false
+        let valid=true
         if input.get("stream") is .Some(value) {
-            let .Some(flag)=value.as_bool() else { return failure(400u16,"invalid_input",anth) }
-            stream=flag
+            if value.as_bool() is .Some(flag) {stream=flag} else {valid=false}
         }
-        if decision && stream {return failure(400u16,"invalid_input",false)}
+        let opts=InputOptions {anth,tools_enabled:capability(root,"tools"),images_enabled:capability(root,"imageInput")}
+        let previous:str="null"
+        if decision {
+            if !valid || stream || !valid_decision_input(input) {return failure(400u16,"invalid_input",false)}
+        } else if responses {
+            if !valid || !response_options_valid(input,opts.tools_enabled) {return failure(400u16,"invalid_input",false,"unsupported responses options")}
+            if input.get("previous_response_id") is .Some(prev) {
+                if !prev.is_null() {
+                    let id=str_field(input,"previous_response_id")
+                    if !Completed.has(id) {return failure(400u16,"unknown_previous_response",false)}
+                    previous=quoted(id)
+                }
+            }
+            let err=response_input_error(input,ResponseInputOptions {tools_enabled:opts.tools_enabled,images_enabled:opts.images_enabled})
+            if !err.is_empty() {return failure(400u16,"invalid_input",false,err)}
+        } else {
+            if anth {
+                let .Some(limit)=input.get("max_tokens") else {return failure(400u16,"invalid_input",true,"max_tokens must be a positive integer")}
+                if !limit.is_number() {return failure(400u16,"invalid_input",true,"max_tokens must be a positive integer")}
+                let max=int_field(input,"max_tokens")
+                if max==0 || max>10000000 {return failure(400u16,"invalid_input",true,"max_tokens must be 1–10000000")}
+            }
+            let code=if anth {"invalid_input"} else {"invalid_messages"}
+            let detail=if anth {"invalid stream, messages or tools"} else {"expected nonempty messages array"}
+            let .Some(messages)=input.get("messages") else {return failure(400u16,code,anth,detail)}
+            if !messages.is_array() || messages.len()==0 {return failure(400u16,code,anth,detail)}
+            if !valid {
+                if anth {return failure(400u16,code,true,detail)}
+                return failure(400u16,"invalid_stream",false)
+            }
+            if !anth && stream && !capability(root,"streaming") {return failure(400u16,"stream_disabled",false)}
+            let err=message_error(input,messages,opts)
+            if !err.is_empty() {return failure(400u16,code,anth,err)}
+        }
         if stream && !capability(root,"streaming") {return failure(400u16,"stream_disabled",anth)}
-        if anth {
-            let max=int_field(input,"max_tokens")
-            if max==0 || max>10000000 { return failure(400u16,"invalid_input",anth) }
-        }
         let api=if decision {"decision"} else if responses {"responses"} else if anth { "anthropic" } else { "chat" }
         let matched=false
         if steps.at(current) is .Some(step) { matched=matches_step(step,input,api,model) }
         if !matched {
             let _=misses.fetch_add(1u64,std.sync.Ordering.AcqRel)
-            return failure(409u16,"scenario_mismatch",anth)
+            return failure(409u16,"scenario_mismatch",anth,"request did not match step ${current+1}")
         }
-        let .Some(step)=steps.at(current) else { return failure(409u16,"scenario_mismatch",anth) }
-        let .Some(reply)=step.get("reply") else { return http.Response.status(500u16) }
+        let .Some(step)=steps.at(current) else { return failure(409u16,"scenario_mismatch",anth,"request did not match step ${current+1}") }
+        let reply=optional_field(step,"reply") ?? step
         if decision { if !decision_choice_offered(reply,input) {return failure(400u16,"invalid_input",false)} }
         let plan=reply_plan(reply)
         let delay=plan.chunk_delay
@@ -77,14 +100,23 @@ priv layer FixtureHttp(move scenario: std.json.Doc): http.App {
         let (_,reserved)=next.compare_exchange(current,current+1,std.sync.Ordering.AcqRel,std.sync.Ordering.Acquire)
         if !reserved {
             let _=misses.fetch_add(1u64,std.sync.Ordering.AcqRel)
-            return failure(409u16,"scenario_mismatch",anth)
+            return failure(409u16,"scenario_mismatch",anth,"request did not match step ${current+1}")
         }
         let status=int_field(reply,"status")
-        if status>0 {return scripted_error(status.to_u16(),int_field(reply,"retryAfter"),anth)}
+        if status>0 {return timed_response(scripted_error(status.to_u16(),int_field(reply,"retryAfter"),anth),reply)}
         if decision {return decision_reply(reply)}
-        let response=if responses { let raw=str_field(root,"instance"); let instance=if raw.is_empty() {"fixture"} else {raw}; responses_plan(model,instance,current+1,plan,stream) }
+        let response=if responses {
+            let raw=str_field(root,"instance")
+            let instance=if raw.is_empty() {"fixture"} else {raw}
+            let id="resp_${instance}_${current+1}"
+            let store=!plan.eof && plan.finish!="length" && plan.finish!="content_filter"
+            if input.get("store") is .Some(v) {if v.as_bool()==.Some(false) {store=false}}
+            let result=responses_plan(model,id,current+1,plan,stream,previous)
+            if store {result.with_header("X-Fixture-Store",id)} else {move result}
+        }
         else if anth { anthropic_plan(model,current+1,plan,stream) }
         else { chat_plan(model,current+1,plan,ChatOptions {stream:stream,include_usage:include}) }
+        response=timed_response(move response,reply)
         if stream { return response.with_header("X-Fixture-Chunk-Delay","${delay}") }
         response
     }
@@ -96,8 +128,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, 
     let scenario=std.json.Doc.parse_bytes(bytes.view_of()) catch { std.json.Bad { .. } => return report_startup("Invalid scenario JSON",1u8) }
     if !validate_scenario(scenario) { return report_startup("Unsupported or invalid scenario",1u8) }
     let port=args.port
-    provide { FixtureHttp(move scenario), Progressive, http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
-        http.serve_exchange(port,http.ServeOptions {tick_ms:.Some(10u64),max_conns:64u64,config:http.Config {max_body:1048576u64,max_head:16384u64,idle_ms:10000u64,write_ms:240000u64}}) catch {
+    provide { ResponseStore, FixtureHttp(move scenario), Progressive, http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+        http.serve_exchange(port,http.ServeOptions {addr:args.addr,tick_ms:.Some(10u64),max_conns:64u64,config:http.Config {max_body:1048576u64,max_head:16384u64,idle_ms:10000u64,write_ms:240000u64}}) catch {
             std.sys.IoError { .. } | http.RouteConflict.Duplicate { .. } |
             http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } |
             http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } |

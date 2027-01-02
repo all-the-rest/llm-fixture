@@ -4,8 +4,7 @@ fn embedding_dim(root:std.json.DocNode)->u64 {
     8u64
 }
 fn embedding_enabled(root:std.json.DocNode)->bool {
-    if root.get("capabilities") is .Some(c) {if c.get("embeddings") is .Some(v) {return v.as_bool() ?? false}}
-    true
+    capability(root,"embeddings")
 }
 fn fixture_vector(input:str,dimension:u64)->Vec<f32> {
     let digest=std.crypto.sha256(input)

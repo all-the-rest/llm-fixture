@@ -43,8 +43,11 @@ def run(binary, scenario_file, enabled):
                     with request(base, "/v1/systemone", body): pass
                 except HTTPError as error:
                     with error:
-                        assert error.code == 400
-                        assert json.load(error)["error"]["code"] == code
+                        if enabled:
+                            assert error.code == 400
+                            assert json.load(error)["error"]["code"] == code
+                        else:
+                            assert error.code == 404
                 else:
                     raise AssertionError("invalid decision request was accepted")
                 assert fetch(base, "/_fixture/state") == before
@@ -58,7 +61,7 @@ def run(binary, scenario_file, enabled):
                 assert result == {"answers": {"label": {"type": "choice", "choice": LABEL, "confidence": 1.0}}, "usage": {"tokens": 7}}, result
                 assert fetch(base, "/_fixture/state") == {"consumed": 1, "remaining": 1, "mismatches": 0}
             else:
-                reject(decision({LABEL: None}), "api_disabled")
+                reject(decision({LABEL: None}), None)
             got = fetch(base, "/v1/chat/completions", {"model": "fixture", "messages": [{"role": "user", "content": "hello"}]})
             assert got["choices"][0]["message"]["content"] == "ok"
             assert fetch(base, "/_fixture/state") == {"consumed": remaining, "remaining": 0, "mismatches": 0}

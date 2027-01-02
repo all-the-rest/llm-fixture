@@ -14,7 +14,7 @@ test "nested pointer semantic matching" {
 test "ordinary OpenAI and Anthropic requests share deterministic state" {
     let scenario=std.json.Doc.parse(SCENARIO)?
     assert validate_scenario(scenario)
-    provide { FixtureHttp(move scenario) } {
+    provide { ResponseStore, FixtureHttp(move scenario) } {
         let a=http.call(http.Method.Post,"/v1/chat/completions","Content-Type: application/json\r\n","{\"model\":\"fixture\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}]}")
         assert a.status==200u16
         let text=std.bytes.to_str(a.body.as_bytes())?
@@ -31,7 +31,7 @@ test "ordinary OpenAI and Anthropic requests share deterministic state" {
 }
 
 test "unsupported scenarios are not silently accepted" {
-    let bad=std.json.Doc.parse("{\"version\":1,\"model\":\"fixture\",\"steps\":[{\"name\":\"a\",\"match\":{\"/model\":\"fixture\"},\"reply\":{\"text\":[\"no\"],\"fault\":\"hang\"}}]}")?
+    let bad=std.json.Doc.parse("{\"version\":1,\"model\":\"fixture\",\"steps\":[{\"name\":\"a\",\"match\":{\"/model\":\"fixture\"},\"reply\":{\"text\":[\"no\"],\"fault\":\"unknown\"}}]}")?
     assert !validate_scenario(bad)
     assert !valid_pointer("/a~2b")
     assert valid_pointer("/a~0b~1c")
@@ -53,17 +53,33 @@ test "fixture vector uses stable public reference bits" {
 test "no-store Responses request yields the scripted response and refuses continuation" {
     let scenario=std.json.Doc.parse("{\"version\":1,\"model\":\"fixture\",\"steps\":[{\"api\":\"responses\",\"name\":\"a\",\"match\":{\"/input\":\"Hello\"},\"reply\":{\"text\":[\"ok\"]}}]}")?
     assert validate_scenario(scenario)
-    provide {FixtureHttp(move scenario)} {
-        let rejected=http.call(http.Method.Post,"/v1/responses","Content-Type: application/json\r\n","{\"model\":\"fixture\",\"input\":\"Hello\"}")
+    provide {ResponseStore, FixtureHttp(move scenario), WireClock, Progressive} {
+        let path="/v1/responses"
+        let rejected=http.call_exchange(http.TestReq.post(path).body_text("{\"model\":\"fixture\",\"input\":\"Hello\",\"background\":true}"))
         assert rejected.status==400u16
-        let result=http.call(http.Method.Post,"/v1/responses","Content-Type: application/json\r\n","{\"model\":\"fixture\",\"input\":\"Hello\",\"store\":false}")
+        let result=http.call_exchange(http.TestReq.post(path).body_text("{\"model\":\"fixture\",\"input\":\"Hello\",\"store\":false}"))
         assert result.status==200u16
-        assert std.bytes.to_str(result.body.as_bytes())?.contains("resp_fixture_1")
-        let follow=http.call(http.Method.Post,"/v1/responses","Content-Type: application/json\r\n","{\"model\":\"fixture\",\"input\":\"Hello\",\"store\":false,\"previous_response_id\":\"resp_fixture_1\"}")
-        assert follow.status==400u16
-        let state=http.call(http.Method.Get,"/_fixture/state")
-        let snapshot=std.json.decode_bytes<Snapshot>(state.body.as_bytes())?
+        let doc=std.json.Doc.parse(result.body_text()?)?
+        let id=str_field(doc.root(),"id")
+        assert id=="resp_fixture_1" && str_field(doc.root(),"status")=="completed" && !Completed.has(id)
+        let follow=http.call_exchange(http.TestReq.post(path).body_text("{\"model\":\"fixture\",\"input\":\"Hello\",\"previous_response_id\":${quoted(id)}}"))
+        assert follow.status==400u16 && follow.body_text()?.contains("unknown_previous_response")
+        let state=http.call_exchange(http.TestReq.get("/_fixture/state"))
+        let snapshot=std.json.decode_bytes<Snapshot>(state.body.view_of())?
         assert snapshot.consumed==1 && snapshot.mismatches==0
+    }
+}
+
+test "null API flags enable embeddings and Responses without publishing EOF or error IDs" {
+    let scenario=std.json.Doc.parse("{\"version\":1,\"model\":\"fixture\",\"capabilities\":{\"responses\":null,\"embeddings\":null},\"steps\":[{\"api\":\"responses\",\"name\":\"a\",\"match\":{\"/input\":\"Hello\"},\"reply\":{\"fault\":\"eof\",\"text\":[\"partial\"]}},{\"api\":\"responses\",\"name\":\"b\",\"match\":{\"/input\":\"Hello\"},\"reply\":{\"status\":429}}]}")?
+    assert validate_scenario(scenario)
+    provide {ResponseStore, FixtureHttp(move scenario), WireClock, Progressive} {
+        let body="{\"model\":\"fixture\",\"input\":\"Hello\"}"
+        assert http.call_exchange(http.TestReq.post("/v1/embeddings").body_text(body)).status==200u16
+        let eof=http.call_exchange(http.TestReq.post("/v1/responses").body_text("{\"model\":\"fixture\",\"input\":\"Hello\",\"stream\":true}"))
+        assert eof.status==200u16 && eof.body_text()?.contains("resp_fixture_1") && !Completed.has("resp_fixture_1")
+        let error=http.call_exchange(http.TestReq.post("/v1/responses").body_text(body))
+        assert error.status==429u16 && !Completed.has("resp_fixture_2")
     }
 }
 
@@ -92,7 +108,7 @@ test "synthetic capability flags reject disabled API and tool reply" {
 test "tools disabled rejects ordinary Anthropic and Responses tool history without advancing" {
     let scenario=std.json.Doc.parse("{\"version\":1,\"model\":\"fixture\",\"capabilities\":{\"tools\":false},\"steps\":[{\"api\":\"responses\",\"name\":\"a\",\"match\":{\"/input\":\"Hello\"},\"reply\":{\"text\":[\"ok\"]}}]}")?
     assert validate_scenario(scenario)
-    provide {FixtureHttp(move scenario)} {
+    provide {ResponseStore, FixtureHttp(move scenario)} {
         let anth=http.call(http.Method.Post,"/v1/messages","Content-Type: application/json\r\n","{\"model\":\"fixture\",\"max_tokens\":4,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"x\",\"content\":\"hello\"}]}]}")
         assert anth.status==400u16
         let rejected=http.call(http.Method.Post,"/v1/responses","Content-Type: application/json\r\n","{\"model\":\"fixture\",\"store\":false,\"input\":[{\"type\":\"function_call_output\",\"call_id\":\"x\",\"output\":\"hello\"}]}")
@@ -121,7 +137,7 @@ test "opaque image references remain inert and respect the synthetic capability"
 test "explicit label-only synthetic decision does not consume invalid requests" {
     let scenario=std.json.Doc.parse("{\"version\":1,\"model\":\"fixture\",\"capabilities\":{\"decision\":true},\"steps\":[{\"api\":\"decision\",\"name\":\"classify\",\"match\":{\"/state\":\"sample\"},\"reply\":{\"decisionLabel\":\"blue\",\"decisionTokens\":4}}]}")?
     assert validate_scenario(scenario)
-    provide {FixtureHttp(move scenario)} {
+    provide {ResponseStore, FixtureHttp(move scenario)} {
         let invalid=http.call(http.Method.Post,"/v1/systemone","Content-Type: application/json\r\n","{\"model\":\"fixture\",\"state\":\"sample\",\"questions\":{\"label\":{\"type\":\"choice\",\"criteria\":{\"red\":null}}}}")
         assert invalid.status==400u16
         let before=http.call(http.Method.Get,"/_fixture/state")
@@ -152,7 +168,7 @@ test "decision fixtures accept only bounded inert labels" {
 test "eof is a streaming-only matched reply without protocol completion" {
     let scenario=std.json.Doc.parse("{\"version\":1,\"model\":\"fixture\",\"steps\":[{\"api\":\"chat\",\"name\":\"a\",\"match\":{\"/model\":\"fixture\"},\"reply\":{\"text\":[\"partial\"],\"fault\":\"eof\"}}]}")?
     assert validate_scenario(scenario)
-    provide { FixtureHttp(move scenario) } {
+    provide { ResponseStore, FixtureHttp(move scenario) } {
         let rejected=http.call(http.Method.Post,"/v1/chat/completions","Content-Type: application/json\r\n","{\"model\":\"fixture\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}]}")
         assert rejected.status==409u16
         let accepted=http.call(http.Method.Post,"/v1/chat/completions","Content-Type: application/json\r\n","{\"model\":\"fixture\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}]}")
@@ -171,7 +187,7 @@ test "eof is a streaming-only matched reply without protocol completion" {
     assert !validate_scenario(error)
 }
 
-test "startup accepts ordinary local flag forms without broadening the bind address" {
+test "startup defaults to loopback and accepts explicit IPv4 wildcard" {
     let a=parse_startup(["-scenario","fixture.json"])
     assert a.run && a.file=="fixture.json" && a.port==8080u16
     let b=parse_startup(["--listen=127.0.0.1:12345","--scenario=synthetic fixture=a.json"])
@@ -180,12 +196,13 @@ test "startup accepts ordinary local flag forms without broadening the bind addr
     assert c.run && c.port==65535u16
     let d=parse_startup(["-scenario=-fixture.json","-listen=127.0.0.1:00080"])
     assert d.run && d.file=="-fixture.json" && d.port==80u16
-    assert loopback_port("0.0.0.0:8080").is_none()
-    assert loopback_port("localhost:8080").is_none()
-    assert loopback_port("127.0.0.2:8080").is_none()
-    assert loopback_port("127.0.0.1:0").is_none()
-    assert loopback_port("127.0.0.1:65536").is_none()
-    assert loopback_port("127.0.0.1:+80").is_none()
+    let wildcard=parse_startup(["-scenario=f","-listen=0.0.0.0:8080"])
+    assert wildcard.run && wildcard.addr==http.ANY_ADDR && wildcard.port==8080u16
+    assert listen_port("localhost:8080","127.0.0.1").is_none()
+    assert listen_port("127.0.0.2:8080","127.0.0.1").is_none()
+    assert listen_port("127.0.0.1:0","127.0.0.1").is_none()
+    assert listen_port("127.0.0.1:65536","127.0.0.1").is_none()
+    assert listen_port("127.0.0.1:+80","127.0.0.1").is_none()
 }
 
 test "startup rejects duplicate and malformed flags before file access" {
@@ -200,4 +217,127 @@ test "startup rejects duplicate and malformed flags before file access" {
         let rejected=parse_startup(args)
         assert !rejected.run && rejected.status==2u8
     }
+}
+
+
+priv layer WireClock: std.sys.Clock {
+    fn now()->u64 {0u64}
+    fn wall()->std.time.Timestamp {std.time.Timestamp {ns:0}}
+    fn zone_offset(_t:std.time.Timestamp)->i64 fails {std.sys.IoError} {0}
+    fn sleep(_d:std.time.Duration) {()}
+}
+
+test "Responses continuation only after completed delivery and within namespace" {
+    let scenario=std.json.Doc.parse("{\"version\":1,\"model\":\"fixture\",\"instance\":\"local\",\"steps\":[{\"api\":\"responses\",\"name\":\"a\",\"match\":{\"/input\":\"Hello\"},\"reply\":{\"text\":[\"ok\"]}},{\"api\":\"responses\",\"name\":\"b\",\"match\":{\"/previous_response_id\":\"resp_local_1\"},\"reply\":{\"text\":[\"done\"]}}]}")?
+    provide {ResponseStore, FixtureHttp(move scenario), WireClock, Progressive} {
+        let path="/v1/responses"
+        let follow="{\"model\":\"fixture\",\"input\":\"again\",\"stream\":true,\"previous_response_id\":\"resp_local_1\"}"
+        let early=http.call_exchange(http.TestReq.post(path).body_text(follow))
+        assert early.status==400u16 && early.body_text()?.contains("unknown_previous_response")
+        let invalid=http.call_exchange(http.TestReq.post(path).body_text("{\"stream\":1,\"previous_response_id\":12}"))
+        assert invalid.body_text()?.contains("unsupported responses options")
+        let first=http.call_exchange(http.TestReq.post(path).body_text("{\"model\":\"fixture\",\"input\":\"Hello\",\"background\":1}"))
+        assert first.status==200u16 && Completed.has("resp_local_1")
+        let foreign=http.call_exchange(http.TestReq.post(path).body_text("{\"previous_response_id\":\"resp_fixture_1\"}"))
+        assert foreign.body_text()?.contains("unknown_previous_response")
+        let second=http.call_exchange(http.TestReq.post(path).body_text(follow))
+        assert second.status==200u16 && Completed.has("resp_local_2")
+        assert second.body_text()?.contains("\"previous_response_id\":\"resp_local_1\"")
+        assert second.header("Cache-Control")==.Some("no-cache")
+        assert second.header("X-Accel-Buffering")==.Some("no")
+    }
+}
+
+test "ServeMux methods and chat stream validation precedence" {
+    let scenario=std.json.Doc.parse(SCENARIO)?
+    provide {ResponseStore, FixtureHttp(move scenario), WireClock, Progressive} {
+        assert http.call_exchange(http.TestReq.get("/missing")).status==404u16
+        assert http.call_exchange(http.TestReq.post("/v1/systemone")).status==404u16
+        let wrong=http.call_exchange(http.TestReq.post("/readyz"))
+        assert wrong.status==405u16 && wrong.header("Allow")==.Some("GET, HEAD")
+        let get=http.call_exchange(http.TestReq.get("/v1/responses"))
+        assert get.status==405u16 && get.header("Allow")==.Some("POST")
+        let head=http.call_exchange(http.TestReq.head("/readyz"))
+        assert head.status==200u16 && head.body_text()?.is_empty()
+        let bad=http.call_exchange(http.TestReq.post("/v1/chat/completions").body_text("{\"messages\":[null],\"stream\":null}"))
+        assert bad.status==400u16 && bad.body_text()?.contains("invalid_stream")
+    }
+}
+
+
+test "Responses options reject only boolean background true and non-null conversation" {
+    for value in ["false","null","42","{}","\"true\""] {
+        let doc=std.json.Doc.parse("{\"background\":${value},\"input\":\"ok\"}")?
+        assert response_options_valid(doc.root(),true)
+        assert response_input_error(doc.root(),ResponseInputOptions {})==""
+    }
+    let bg=std.json.Doc.parse("{\"background\":true}")?
+    let conv=std.json.Doc.parse("{\"conversation\":false}")?
+    assert !response_options_valid(bg.root(),true)
+    assert !response_options_valid(conv.root(),true)
+}
+
+test "top-level system metadata is opaque but malformed message content is rejected" {
+    let doc=std.json.Doc.parse("{\"system\":{},\"messages\":[{\"role\":\"user\",\"content\":\"ok\"}]}")?
+    let bad=std.json.Doc.parse("{\"messages\":[{\"role\":\"user\",\"content\":{}}]}")?
+    for anth in [true,false] {
+        let opts=InputOptions {anth}
+        if doc.root().get("messages") is .Some(messages) {assert message_error(doc.root(),messages,opts)==""}
+        if bad.root().get("messages") is .Some(messages) {assert !message_error(bad.root(),messages,opts).is_empty()}
+    }
+}
+
+test "initial delay and HTTP error timing accept only bounded integers" {
+    let ok=std.json.Doc.parse("{\"status\":429,\"retryAfter\":2,\"usage\":null,\"delayMS\":30000,\"chunkDelayMS\":1000}")?
+    assert valid_reply_plan(ok.root())
+    let response=timed_response(scripted_error(429u16,2u64,false),ok.root())
+    assert response.header("X-Fixture-Delay")==.Some("30000")
+    assert response.header("X-Fixture-Chunk-Delay").is_none()
+    for value in ["-1","30001","true","1.5","\"100\""] {
+        let bad=std.json.Doc.parse("{\"delayMS\":${value}}")?
+        assert !valid_reply_plan(bad.root())
+    }
+    let bad_chunk=std.json.Doc.parse("{\"status\":503,\"chunkDelayMS\":1001}")?
+    assert !valid_reply_plan(bad_chunk.root())
+}
+
+test "delay budget includes hang and tool framing at the exact limit" {
+    let tools=Vec.new<str>()
+    for i in 0..35 { tools.push("{\"id\":\"t${i}\",\"name\":\"f\",\"args\":[\"{}\"]}") }
+    let fields="\"tools\":[${std.text.join(tools,",")}],\"chunkDelayMS\":1000,\"fault\":\"hang\""
+    let exact=std.json.Doc.parse("{${fields},\"delayMS\":27000}")?
+    let excess=std.json.Doc.parse("{${fields},\"delayMS\":27001}")?
+    assert valid_reply_plan(exact.root())
+    assert !valid_reply_plan(excess.root())
+}
+
+test "instance alphabet and optional scenario defaults" {
+    for value in ["a.b","/","ä","x y","123456789012345678901234567890123"] {
+        let bad=std.json.Doc.parse("{\"version\":1,\"model\":\"m\",\"instance\":${quoted(value)},\"steps\":[{\"name\":\"a\",\"match\":{\"/model\":\"m\"}}]}")?
+        assert !validate_scenario(bad)
+    }
+    let scenario=std.json.Doc.parse("{\"version\":1,\"model\":\"m\",\"instance\":\"aZ-_5678901234567890123456789012\",\"capabilities\":{\"streaming\":null},\"steps\":[{\"api\":null,\"name\":\"a\",\"match\":{\"/model\":\"m\"}},{\"name\":\"b\",\"match\":{\"/model\":\"m\"},\"reply\":null}]}")?
+    assert validate_scenario(scenario)
+    assert capability(scenario.root(),"streaming")
+    let empty=std.json.Doc.parse("{\"text\":null,\"reasoning\":null,\"tools\":null,\"finish\":null,\"delayMS\":null,\"chunkDelayMS\":null,\"fault\":null,\"usage\":null,\"status\":null,\"retryAfter\":null}")?
+    assert valid_reply_plan(empty.root())
+    let plan=reply_plan(empty.root())
+    assert !plan.has_usage && plan.finish=="stop" && plan.text.is_empty()
+}
+
+test "hang reserves once and emits only nonterminal frames" {
+    let scenario=std.json.Doc.parse("{\"version\":1,\"model\":\"m\",\"steps\":[{\"name\":\"a\",\"match\":{\"/model\":\"m\"},\"reply\":{\"text\":[\"partial\"],\"fault\":\"hang\"}}]}")?
+    assert validate_scenario(scenario)
+    provide { ResponseStore, FixtureHttp(move scenario) } {
+        let rejected=http.call(http.Method.Post,"/v1/chat/completions","Content-Type: application/json\r\n","{\"model\":\"m\",\"messages\":[{\"role\":\"user\"}]}")
+        assert rejected.status==409u16
+        let accepted=http.call(http.Method.Post,"/v1/chat/completions","Content-Type: application/json\r\n","{\"model\":\"m\",\"stream\":true,\"messages\":[{\"role\":\"user\"}]}")
+        let body=std.bytes.to_str(accepted.body.as_bytes())?
+        assert body.contains("partial") && !body.contains("[DONE]") && !body.contains("\"finish_reason\":\"stop\"")
+        let state=http.call(http.Method.Get,"/_fixture/state")
+        let snapshot=std.json.decode_bytes<Snapshot>(state.body.as_bytes())?
+        assert snapshot.consumed==1 && snapshot.remaining==0 && snapshot.mismatches==1
+    }
+    let disabled=std.json.Doc.parse("{\"version\":1,\"model\":\"m\",\"capabilities\":{\"streaming\":false},\"steps\":[{\"name\":\"a\",\"match\":{\"/model\":\"m\"},\"reply\":{\"fault\":\"hang\"}}]}")?
+    assert !validate_scenario(disabled)
 }

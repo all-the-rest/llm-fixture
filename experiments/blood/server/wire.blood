@@ -7,9 +7,23 @@ fn anthropic_event(mut body: str, kind: str, fields: str) {
     sse(mut body,"{\"type\":${quoted(kind)}${fields}}")
 }
 fn anthropic_error_type(status:u16)->str { if status==401u16 {"authentication_error"} else if status==403u16 {"permission_error"} else if status==404u16 {"not_found_error"} else if status==429u16 {"rate_limit_error"} else if status==529u16 {"overloaded_error"} else if status>=500u16 {"api_error"} else {"invalid_request_error"} }
-fn failure(status: u16, code: str, anthropic: bool) -> http.Response {
-    if anthropic { return http.Response.text(status,"{\"type\":\"error\",\"error\":{\"type\":${quoted(anthropic_error_type(status))},\"message\":\"fixture request refused\"}}").with_content_type("application/json") }
-    http.Response.text(status,"{\"error\":{\"type\":\"fixture_error\",\"code\":${quoted(code)},\"message\":\"fixture request refused\"}}").with_content_type("application/json")
+fn failure(status: u16, code: str, anthropic: bool, detail:str="") -> http.Response {
+    let message=if !detail.is_empty() {detail.clone()} else {match code {
+        "invalid_json" => "expected JSON object",
+        "invalid_stream" => "stream must be boolean",
+        "invalid_messages" => "expected nonempty messages array",
+        "stream_disabled" => "streaming disabled",
+        "unknown_previous_response" => "unknown or incomplete previous response",
+        "body_limit" => "unreadable or oversized request",
+        "capacity" => "fixture at capacity",
+        "invalid_model" => "unknown fixture model",
+        "unsupported_encoding" => "expected float or base64 encoding",
+        "invalid_dimensions" => "dimensions exceeds configured range",
+        "batch_size" => "batch must contain 1–64 strings",
+        _ => "invalid input"
+    }}
+    if anthropic { return http.Response.text(status,"{\"type\":\"error\",\"error\":{\"type\":${quoted(anthropic_error_type(status))},\"message\":${quoted(message)}}}").with_content_type("application/json") }
+    http.Response.text(status,"{\"error\":{\"type\":\"fixture_error\",\"code\":${quoted(code)},\"message\":${quoted(message)}}}").with_content_type("application/json")
 }
 fn chat_chunk(model: str, id: u64, delta: str, finish: str, include: bool) -> str {
     let usage=if include { ",\"usage\":null" } else { "" }

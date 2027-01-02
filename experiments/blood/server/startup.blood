@@ -3,12 +3,13 @@ namespace llm_fixture
 struct Startup {
     run: bool = false,
     file: str = "",
+    addr: u32 = http.LOOPBACK,
     port: u16 = 8080u16,
     message: str = "",
     status: u8 = 0u8,
 }
 
-const STARTUP_USAGE: str = "Usage: llm-fixture -scenario FILE [-listen 127.0.0.1:PORT]\n  -scenario  Path to bounded, read-only scenario JSON\n  -listen    Test-only IPv4 loopback address (default 127.0.0.1:8080)\n  -h, --help Show this help\n"
+const STARTUP_USAGE: str = "Usage: llm-fixture -scenario FILE [-listen 127.0.0.1:PORT]\n  -scenario  Path to bounded, read-only scenario JSON\n  -listen    Test-only 127.0.0.1 (default port 8080) or explicit 0.0.0.0:PORT\n  -h, --help Show this help\n"
 
 fn report_startup(message: str, status: u8) -> u8 needs { std.sys.Stdio } {
     // All callers use fixed diagnostics; never echo file paths or argv.
@@ -20,9 +21,9 @@ fn startup_failure(message: str, status: u8 = 2u8) -> Startup {
     Startup { message:message.clone(), status }
 }
 
-fn loopback_port(value: str) -> Option<u16> {
+fn listen_port(value: str, host:str) -> Option<u16> {
     let parts=std.text.split(value,":")
-    if parts.len()!=2 || parts[0]!="127.0.0.1" || parts[1].is_empty() { return .None }
+    if parts.len()!=2 || parts[0]!=host || parts[1].is_empty() { return .None }
     for i in 0..parts[1].len() {
         if !std.text.is_ascii_digit(std.text.byte(parts[1],i)) { return .None }
     }
@@ -41,6 +42,7 @@ fn parse_startup(args: Vec<str>) -> Startup {
     let file: str=""
     let scenario_seen=false
     let listen_seen=false
+    let addr=http.LOOPBACK
     let port=8080u16
     let i=0u64
     while i<args.len() {
@@ -61,11 +63,13 @@ fn parse_startup(args: Vec<str>) -> Startup {
         } else {
             if listen_seen { return startup_failure("Duplicate -listen") }
             listen_seen=true
-            let .Some(parsed)=loopback_port(value) else { return startup_failure("Listen address must be 127.0.0.1 with a port from 1 to 65535") }
+            let host=if value.starts_with("0.0.0.0:") {"0.0.0.0"} else {"127.0.0.1"}
+            if host=="0.0.0.0" {addr=http.ANY_ADDR}
+            let .Some(parsed)=listen_port(value,host) else { return startup_failure("Listen address must be 127.0.0.1 or 0.0.0.0 with a port from 1 to 65535") }
             port=parsed
         }
         i+=1
     }
     if file.is_empty() { return startup_failure("-scenario is required",1u8) }
-    Startup { run:true, file, port }
+    Startup { run:true, file, addr, port }
 }

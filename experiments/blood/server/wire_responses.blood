@@ -10,12 +10,11 @@ fn response_reasoning(id:str,summary:str)->str { "{\"type\":\"reasoning\",\"id\"
 fn response_message(id:str,status:str,content:str)->str { "{\"type\":\"message\",\"id\":${quoted(id)},\"status\":${quoted(status)},\"role\":\"assistant\",\"content\":${content}}" }
 struct FunctionFields { id:str, call_id:str, name:str, status:str, args:str }
 fn response_function(f:FunctionFields)->str { "{\"type\":\"function_call\",\"id\":${quoted(f.id)},\"call_id\":${quoted(f.call_id)},\"name\":${quoted(f.name)},\"arguments\":${quoted(f.args)},\"status\":${quoted(f.status)}}" }
-struct ResponseFields { id:str, model:str, status:str, items:str, usage:str, incomplete:str }
+struct ResponseFields { previous:str, id:str, model:str, status:str, items:str, usage:str, incomplete:str }
 fn response_root(r:ResponseFields)->str {
-    "{\"id\":${quoted(r.id)},\"object\":\"response\",\"created_at\":0,\"status\":${quoted(r.status)},\"model\":${quoted(r.model)},\"output\":${r.items},\"parallel_tool_calls\":true,\"tool_choice\":\"auto\",\"tools\":[],\"previous_response_id\":null,\"incomplete_details\":${r.incomplete},\"error\":null,\"usage\":${r.usage}}"
+    "{\"id\":${quoted(r.id)},\"object\":\"response\",\"created_at\":0,\"status\":${quoted(r.status)},\"model\":${quoted(r.model)},\"output\":${r.items},\"parallel_tool_calls\":true,\"tool_choice\":\"auto\",\"tools\":[],\"previous_response_id\":${r.previous},\"incomplete_details\":${r.incomplete},\"error\":null,\"usage\":${r.usage}}"
 }
-fn responses_plan(model:str,instance:str,n:u64,p:ReplyPlan,stream:bool)->http.Response {
-    let id="resp_${instance}_${n}"
+fn responses_plan(model:str,id:str,n:u64,p:ReplyPlan,stream:bool,previous:str)->http.Response {
     let rid="rs_${id}"
     let mid="msg_fixture_${n}"
     let reasoning=std.text.join(p.reasoning,"")
@@ -32,12 +31,12 @@ fn responses_plan(model:str,instance:str,n:u64,p:ReplyPlan,stream:bool)->http.Re
     let status=if p.finish=="length" || p.finish=="content_filter" {"incomplete"} else {"completed"}
     let incomplete=if p.finish=="length" {"{\"reason\":\"max_output_tokens\"}"} else if p.finish=="content_filter" {"{\"reason\":\"content_filter\"}"} else {"null"}
     let usage="{\"input_tokens\":${p.prompt},\"input_tokens_details\":{\"cached_tokens\":0},\"output_tokens\":${p.completion},\"output_tokens_details\":{\"reasoning_tokens\":0},\"total_tokens\":${p.prompt+p.completion}}"
-    let final_response=response_root(ResponseFields {id:id.clone(),model:model.clone(),status:status.clone(),items:"[${std.text.join(items,",")}]",usage,incomplete:incomplete.clone()})
+    let final_response=response_root(ResponseFields {previous:previous.clone(),id:id.clone(),model:model.clone(),status:status.clone(),items:"[${std.text.join(items,",")}]",usage,incomplete:incomplete.clone()})
     if !stream { return http.Response.text(200u16,final_response).with_content_type("application/json") }
     let body:str=""
     let seq=0u64
     let index=0u64
-    let start=response_root(ResponseFields {id:id.clone(),model:model.clone(),status:"in_progress",items:"[]",usage:"null",incomplete:incomplete.clone()})
+    let start=response_root(ResponseFields {previous:previous.clone(),id:id.clone(),model:model.clone(),status:"in_progress",items:"[]",usage:"null",incomplete:incomplete.clone()})
     response_event(mut body,mut seq,"response.created",",\"response\":${start}")
     response_event(mut body,mut seq,"response.in_progress",",\"response\":${start}")
     if !p.reasoning.is_empty() {
@@ -77,8 +76,7 @@ fn responses_plan(model:str,instance:str,n:u64,p:ReplyPlan,stream:bool)->http.Re
     http.Response.text(200u16,move body).with_content_type("text/event-stream").with_header("Cache-Control","no-cache").with_header("X-Accel-Buffering","no")
 }
 fn responses_enabled(root:std.json.DocNode)->bool {
-    if root.get("capabilities") is .Some(c) {if c.get("responses") is .Some(v) {return v.as_bool() ?? false}}
-    true
+    capability(root,"responses")
 }
 @derive(Copy)
 struct ResponsePartOptions { tool_output:bool = false, images_enabled:bool = true }
@@ -97,38 +95,49 @@ fn response_text_parts(parts:std.json.DocNode,opts:ResponsePartOptions)->bool {
 }
 @derive(Copy)
 struct ResponseInputOptions { tools_enabled:bool = true, images_enabled:bool = true }
-fn responses_input_valid(req:std.json.DocNode,opts:ResponseInputOptions)->bool {
-    if !tools_option_valid(req,opts.tools_enabled){return false}
+fn response_options_valid(req:std.json.DocNode,tools:bool)->bool {
+    if !tools_option_valid(req,tools){return false}
     if req.get("conversation") is .Some(c) {if !c.is_null(){return false}}
-    if req.get("background") is .Some(b) {if !b.is_null() && b.as_bool()!=.Some(false){return false}}
-    // Explicit no-store only until continuation lifecycle is proved.
-    let .Some(store)=req.get("store") else {return false}
-    if store.as_bool() != .Some(false) {return false}
-    let .Some(input)=req.get("input") else {return false}
-    if input.is_str() {return true}
-    if !input.is_array() {return false}
+    if req.get("background") is .Some(b) {if b.as_bool()==.Some(true){return false}}
+    true
+}
+fn response_input_error(req:std.json.DocNode,opts:ResponseInputOptions)->str {
+    let .Some(input)=req.get("input") else {return "input required"}
+    if input.is_str() {return ""}
+    if !input.is_array() {return "input required"}
     for i in 0..input.len() {
-        let .Some(p)=input.at(i) else {return false}
-        if !p.is_object() {return false}
+        let .Some(p)=input.at(i) else {return "invalid input item"}
+        if !p.is_object() {return "invalid input item"}
         let kind=str_field(p,"type")
         if kind=="reasoning" {continue}
         if kind=="function_call" || kind=="function_call_output" {
-            if !opts.tools_enabled {return false}
+            if !opts.tools_enabled {return "invalid or disabled function call item"}
             let id=str_field(p,"call_id")
-            if id.is_empty() || id.len()>128 {return false}
+            if id.is_empty() || id.len()>128 {return "invalid or disabled function call item"}
             if kind=="function_call" {
                 let name=str_field(p,"name")
-                if name.is_empty() || name.len()>128 {return false}
-                let args=std.json.Doc.parse(str_field(p,"arguments")) catch {std.json.Bad { .. }=>return false}
-                if !args.root().is_object(){return false}
+                if name.is_empty() || name.len()>128 {return "invalid or disabled function call item"}
+                let args=std.json.Doc.parse(str_field(p,"arguments")) catch {std.json.Bad { .. }=>return "invalid or disabled function call item"}
+                if !args.root().is_object(){return "invalid or disabled function call item"}
             } else {
-                let .Some(o)=p.get("output") else {return false}
-                if !o.is_str() && (!o.is_array() || o.len()==0 || o.len()>128 || !response_text_parts(o,ResponsePartOptions {tool_output:true,images_enabled:opts.images_enabled})) {return false}
+                let .Some(o)=p.get("output") else {return "invalid or disabled function call item"}
+                if !o.is_str() && (!o.is_array() || o.len()==0 || o.len()>128 || !response_text_parts(o,ResponsePartOptions {tool_output:true,images_enabled:opts.images_enabled})) {return "invalid or disabled function call item"}
             }
         } else {
-            let .Some(content)=p.get("content") else {return false}
-            if !content.is_str() && !response_text_parts(content,ResponsePartOptions {images_enabled:opts.images_enabled}) {return false}
+            let .Some(content)=p.get("content") else {return "invalid content"}
+            if !content.is_str() && !response_text_parts(content,ResponsePartOptions {images_enabled:opts.images_enabled}) {return if content.is_array() {"unsupported content part"} else {"invalid content"}}
         }
     }
-    true
+    ""
+}
+
+// One store per server. Each of at most 1024 scenario steps produces at most one ID.
+priv service Completed {
+    fn has(id:str)->bool
+    fn publish(id:str)
+}
+priv layer ResponseStore: Completed {
+    let ids: std.sync.Shared<std.sync.Mutex<Map<str,bool>>> = std.sync.Shared.new_mutex<Map<str,bool>>(Map.new<str,bool>())
+    fn has(id:str)->bool { ids.with_mutex(|mut xs| xs.get(id) ?? false) }
+    fn publish(id:str) { ids.with_mutex(|mut xs| { xs.insert(id.clone(),true) }) }
 }

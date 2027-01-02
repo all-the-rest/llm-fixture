@@ -3,8 +3,7 @@ namespace llm_fixture
 // Explicit synthetic label-only decision scenarios. No tool-choice questions,
 // instructions, model invocation or external provider traffic are supported.
 fn decision_enabled(root:std.json.DocNode)->bool {
-    if root.get("capabilities") is .Some(c) {if c.get("decision") is .Some(v) {return v.as_bool() ?? false}}
-    false
+    capability(root,"decision")
 }
 fn valid_decision_reply(reply:std.json.DocNode)->bool {
     if !only(reply,["decisionLabel","decisionTokens"]) {return false}

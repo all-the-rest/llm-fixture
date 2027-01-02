@@ -64,6 +64,7 @@ jobs:
           python capabilities_smoke.py target/llm-fixture-blood-${{ matrix.target }}${{ matrix.suffix }}
           python images_smoke.py target/llm-fixture-blood-${{ matrix.target }}${{ matrix.suffix }}
           python eof_smoke.py target/llm-fixture-blood-${{ matrix.target }}${{ matrix.suffix }}
+          python delay_hang_smoke.py target/llm-fixture-blood-${{ matrix.target }}${{ matrix.suffix }}
           python decision_smoke.py target/llm-fixture-blood-${{ matrix.target }}${{ matrix.suffix }}
           python -c "import hashlib,pathlib; p=pathlib.Path('target/llm-fixture-blood-${{ matrix.target }}${{ matrix.suffix }}'); p.with_suffix(p.suffix+'.sha256').write_text(hashlib.sha256(p.read_bytes()).hexdigest()+'  '+p.name+'\n')"
       - name: Compare ordinary fixture wire responses against Go
@@ -76,7 +77,7 @@ jobs:
           go version
           go build -trimpath -o "$RUNNER_TEMP/llm-fixture-go" .
           cd experiments/blood
-          for smoke in startup_smoke.py smoke.py tools_smoke.py anthropic_tools_smoke.py embeddings_smoke.py responses_smoke.py errors_smoke.py capabilities_smoke.py images_smoke.py eof_smoke.py; do
+          for smoke in startup_smoke.py smoke.py tools_smoke.py anthropic_tools_smoke.py embeddings_smoke.py responses_smoke.py errors_smoke.py capabilities_smoke.py images_smoke.py eof_smoke.py delay_hang_smoke.py; do
             python "$smoke" target/llm-fixture-blood-linux-x86_64 "$RUNNER_TEMP/llm-fixture-go"
           done
       # Only read the immutable synthetic fixture files, never run consumer scripts.

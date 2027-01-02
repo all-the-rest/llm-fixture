@@ -1,14 +1,26 @@
 namespace llm_fixture
 
+// Timing metadata stays between FixtureHttp and Progressive, never on the wire.
+fn timed_response(move response:http.Response,reply:std.json.DocNode)->http.Response {
+    let delay=int_field(reply,"delayMS")
+    if delay>0 { response=response.with_header("X-Fixture-Delay","${delay}") }
+    if str_field(reply,"fault")=="hang" { response=response.with_header("X-Fixture-Hang","1") }
+    response
+}
+
 struct OutputFlight {
+    hang: bool = false
     frames: Vec<str>
+    store_id: str = ""
+    yield_first: bool = false
+    immediate: u64 = 0u64
     index: u64 = 0u64
     offset: u64 = 0u64
     delay_ns: u64 = 0u64
     ready_ns: u64 = 0u64
 }
 
-priv layer Progressive: http.Exchange needs { http.App, std.sys.Clock } {
+priv layer Progressive: http.Exchange needs { Completed, http.App, std.sys.Clock } {
     let flights: std.sync.Shared<std.sync.Mutex<Map<u64,OutputFlight>>> = std.sync.Shared.new_mutex<Map<u64,OutputFlight>>(Map.new<u64,OutputFlight>())
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -16,29 +28,46 @@ priv layer Progressive: http.Exchange needs { http.App, std.sys.Clock } {
             return http.Outcome.Reply(failure(503u16,"capacity",meta.route_id==6u32))
         }
         let response=http.App.handle(mut req)
-        if response.status!=200u16 || response.content_type!="text/event-stream" { return http.Outcome.Reply(move response) }
+        let store_id=response.header("X-Fixture-Store") ?? ""
+        let streaming=response.content_type=="text/event-stream"
+        let initial=response.header("X-Fixture-Delay") ?? "0"
+        if !streaming && store_id.is_empty() && initial=="0" { return http.Outcome.Reply(move response) }
+        let delay_ms=std.num.parse_u64(initial) catch { std.Malformed { .. } | std.Overflow { .. } => return http.Outcome.Abort }
+        if delay_ms>30000 { return http.Outcome.Abort }
+        let hang=response.header("X-Fixture-Hang")==.Some("1")
         let text=std.bytes.to_str(response.body.as_bytes()) catch { std.Malformed { .. } => return http.Outcome.Abort }
         if text.len()>8*1024*1024 { return http.Outcome.Abort }
         let raw_delay=response.header("X-Fixture-Chunk-Delay") ?? "0"
         let delay=std.num.parse_u64(raw_delay) catch { std.Malformed { .. } | std.Overflow { .. } => return http.Outcome.Abort }
         if delay>1000 { return http.Outcome.Abort }
         let frames=Vec.new<str>()
-        for frame in std.text.split(text,"\n\n") {
+        if !streaming {frames.push(text.clone())} else {for frame in std.text.split(text,"\n\n") {
             if !frame.is_empty() { frames.push("${frame}\n\n") }
-        }
+        }}
         if frames.is_empty() { return http.Outcome.Abort }
         let key=meta.conn_id.raw()
         let ns=delay*1000000u64
-        let item=OutputFlight {frames:move frames,delay_ns:ns,ready_ns:std.sys.Clock.now()+ns}
+        let immediate=match response.header("X-Fixture-Immediate") ?? "0" {"2"=>2u64,"1"=>1u64,_=>0u64}
+        // Force a live pull even for a short JSON body: synchronous Done can
+        // invoke on_close before the reactor has written any bytes.
+        let item=OutputFlight {hang,store_id:store_id.clone(),yield_first:key!=0u64 && !store_id.is_empty(),immediate,frames:move frames,delay_ns:ns,ready_ns:std.sys.Clock.now()+ns+delay_ms*1000000u64}
+        // sse() supplies Cache-Control: no-cache. Never drop the other header.
+        let head=if streaming {
+            (try http.ResponseHead.sse().with_header("X-Accel-Buffering","no")).ok()
+        } else {(try http.ResponseHead.new(response.status).with_content_type("application/json")).ok()}
+        let .Some(head)=head else {return http.Outcome.Abort}
+        if response.header("Retry-After") is .Some(retry) {
+            let .Some(h)=(try head.with_header("Retry-After",retry)).ok() else { return http.Outcome.Abort }
+            head=move h
+        }
         flights.with_mutex(|mut xs| { xs.insert(key,move item) })
-        let head=(try http.ResponseHead.sse().with_header("X-Accel-Buffering","no")).ok() ?? http.ResponseHead.sse()
         http.Outcome.Pull {head,flight:http.FlightId.new(key)}
     }
     fn pull(_meta:http.RequestMeta,flight:http.FlightId,mut out:std.bytes.Bytes) -> http.PullStep {
         let key=flight.raw()
         let .Some(s)=flights.with_mutex(|mut xs| xs.remove(key)) else { return http.PullStep.Abort }
         let now=std.sys.Clock.now()
-        if now<s.ready_ns { flights.with_mutex(|mut xs| { xs.insert(key,move s) }); return http.PullStep.Wait }
+        if s.yield_first || now<s.ready_ns { s.yield_first=false; flights.with_mutex(|mut xs| { xs.insert(key,move s) }); return http.PullStep.Wait }
         if s.index>=s.frames.len() { return http.PullStep.Done }
         let frame=s.frames[s.index].clone()
         let limit=std.num.min(16384u64,frame.len()-s.offset)
@@ -47,11 +76,25 @@ priv layer Progressive: http.Exchange needs { http.App, std.sys.Clock } {
         if s.offset==frame.len() {
             s.offset=0u64
             s.index+=1u64
-            if s.index==s.frames.len() { return http.PullStep.Done }
-            s.ready_ns=now+s.delay_ns
+            if s.index==s.frames.len() {
+                if s.hang {
+                    s.ready_ns=now+30000000000u64
+                    flights.with_mutex(|mut xs| { xs.insert(key,move s) })
+                    return http.PullStep.More
+                }
+                // Keep the reservation and ID until clean close, not just enqueue.
+                s.frames.clear()
+                flights.with_mutex(|mut xs| { xs.insert(key,move s) })
+                return http.PullStep.Done
+            }
+            s.ready_ns=if s.index+s.immediate>=s.frames.len() {now} else {now+s.delay_ns}
         }
         flights.with_mutex(|mut xs| { xs.insert(key,move s) })
         http.PullStep.More
     }
-    fn on_close(meta:http.RequestMeta,_reason:http.StreamCloseReason) { let _=flights.with_mutex(|mut xs| xs.remove(meta.conn_id.raw())) }
+    fn on_close(meta:http.RequestMeta,reason:http.StreamCloseReason) {
+        if flights.with_mutex(|mut xs| xs.remove(meta.conn_id.raw())) is .Some(s) {
+            if reason is .Closed && s.frames.is_empty() && !s.store_id.is_empty() { Completed.publish(s.store_id) }
+        }
+    }
 }
