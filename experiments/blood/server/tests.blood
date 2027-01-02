@@ -31,7 +31,7 @@ test "ordinary OpenAI and Anthropic requests share deterministic state" {
 }
 
 test "unsupported scenarios are not silently accepted" {
-    let bad=std.json.Doc.parse("{\"version\":1,\"model\":\"fixture\",\"steps\":[{\"name\":\"a\",\"match\":{\"/model\":\"fixture\"},\"reply\":{\"text\":[\"no\"],\"fault\":\"eof\"}}]}")?
+    let bad=std.json.Doc.parse("{\"version\":1,\"model\":\"fixture\",\"steps\":[{\"name\":\"a\",\"match\":{\"/model\":\"fixture\"},\"reply\":{\"text\":[\"no\"],\"fault\":\"hang\"}}]}")?
     assert !validate_scenario(bad)
     assert !valid_pointer("/a~2b")
     assert valid_pointer("/a~0b~1c")
@@ -147,4 +147,26 @@ test "decision fixtures accept only bounded inert labels" {
     assert decision_choice_offered(reply.root(),input.root())
     assert !decision_choice_offered(missing.root(),input.root())
     assert !valid_decision_input(extra.root())
+}
+
+test "eof is a streaming-only matched reply without protocol completion" {
+    let scenario=std.json.Doc.parse("{\"version\":1,\"model\":\"fixture\",\"steps\":[{\"api\":\"chat\",\"name\":\"a\",\"match\":{\"/model\":\"fixture\"},\"reply\":{\"text\":[\"partial\"],\"fault\":\"eof\"}}]}")?
+    assert validate_scenario(scenario)
+    provide { FixtureHttp(move scenario) } {
+        let rejected=http.call(http.Method.Post,"/v1/chat/completions","Content-Type: application/json\r\n","{\"model\":\"fixture\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}]}")
+        assert rejected.status==409u16
+        let accepted=http.call(http.Method.Post,"/v1/chat/completions","Content-Type: application/json\r\n","{\"model\":\"fixture\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}]}")
+        assert accepted.status==200u16
+        let body=std.bytes.to_str(accepted.body.as_bytes())?
+        assert body.contains("partial")
+        assert !body.contains("[DONE]")
+        assert !body.contains("\"finish_reason\":\"stop\"")
+        let state=http.call(http.Method.Get,"/_fixture/state")
+        let snapshot=std.json.decode_bytes<Snapshot>(state.body.as_bytes())?
+        assert snapshot.consumed==1 && snapshot.remaining==0 && snapshot.mismatches==1
+    }
+    let disabled=std.json.Doc.parse("{\"version\":1,\"model\":\"fixture\",\"capabilities\":{\"streaming\":false},\"steps\":[{\"name\":\"a\",\"match\":{\"/model\":\"fixture\"},\"reply\":{\"fault\":\"eof\"}}]}")?
+    assert !validate_scenario(disabled)
+    let error=std.json.Doc.parse("{\"version\":1,\"model\":\"fixture\",\"steps\":[{\"name\":\"a\",\"match\":{\"/model\":\"fixture\"},\"reply\":{\"status\":503,\"fault\":\"eof\"}}]}")?
+    assert !validate_scenario(error)
 }

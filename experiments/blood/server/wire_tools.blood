@@ -25,9 +25,11 @@ fn chat_plan(model:str,id:u64,p:ReplyPlan,options:ChatOptions)->http.Response {
         sse(mut body,chat_chunk(model,id,"{\"tool_calls\":[{\"index\":${i},\"id\":${quoted(t.id)},\"type\":\"function\",\"function\":{\"name\":${quoted(t.name)},\"arguments\":\"\"}}]}","null",include))
         for part in t.args { sse(mut body,chat_chunk(model,id,"{\"tool_calls\":[{\"index\":${i},\"function\":{\"arguments\":${quoted(part)}}}]}","null",include)) }
     }
-    sse(mut body,chat_chunk(model,id,"{}",finish,include))
-    if include && p.has_usage { sse(mut body,"{\"id\":\"chatcmpl-fixture-${id}\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":${quoted(model)},\"choices\":[],\"usage\":${usage}}") }
-    sse(mut body,"[DONE]")
+    if !p.eof {
+        sse(mut body,chat_chunk(model,id,"{}",finish,include))
+        if include && p.has_usage { sse(mut body,"{\"id\":\"chatcmpl-fixture-${id}\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":${quoted(model)},\"choices\":[],\"usage\":${usage}}") }
+        sse(mut body,"[DONE]")
+    }
     http.Response.text(200u16,move body).with_content_type("text/event-stream").with_header("Cache-Control","no-cache").with_header("X-Accel-Buffering","no")
 }
 fn anth_stop(finish:str)->str {
@@ -65,7 +67,9 @@ fn anthropic_plan(model:str,id:u64,p:ReplyPlan,stream:bool)->http.Response {
     if !p.reasoning.is_empty() { anth_block(mut body,index,BlockSpec {initial:"{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}",fragments:p.reasoning.clone(),delta_type:"thinking_delta",key:"thinking",signature:true}); index+=1 }
     if !p.text.is_empty() { anth_block(mut body,index,BlockSpec {initial:"{\"type\":\"text\",\"text\":\"\"}",fragments:p.text.clone(),delta_type:"text_delta",key:"text"}); index+=1 }
     for t in p.tools { anth_block(mut body,index,BlockSpec {initial:"{\"type\":\"tool_use\",\"id\":${quoted(t.id)},\"name\":${quoted(t.name)},\"input\":{}}",fragments:t.args.clone(),delta_type:"input_json_delta",key:"partial_json"}); index+=1 }
-    anthropic_event(mut body,"message_delta",",\"delta\":{\"stop_reason\":${stop},\"stop_sequence\":null},\"usage\":{\"output_tokens\":${p.completion}}")
-    anthropic_event(mut body,"message_stop","")
+    if !p.eof {
+        anthropic_event(mut body,"message_delta",",\"delta\":{\"stop_reason\":${stop},\"stop_sequence\":null},\"usage\":{\"output_tokens\":${p.completion}}")
+        anthropic_event(mut body,"message_stop","")
+    }
     http.Response.text(200u16,move body).with_content_type("text/event-stream").with_header("Cache-Control","no-cache").with_header("X-Accel-Buffering","no")
 }

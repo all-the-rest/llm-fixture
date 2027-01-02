@@ -73,7 +73,7 @@ fn responses_plan(model:str,instance:str,n:u64,p:ReplyPlan,stream:bool)->http.Re
         response_event(mut body,mut seq,"response.output_item.done",",\"output_index\":${index},\"item\":${items[index]}")
         index+=1
     }
-    response_event(mut body,mut seq,"response.${status}",",\"response\":${final_response}")
+    if !p.eof { response_event(mut body,mut seq,"response.${status}",",\"response\":${final_response}") }
     http.Response.text(200u16,move body).with_content_type("text/event-stream").with_header("Cache-Control","no-cache").with_header("X-Accel-Buffering","no")
 }
 fn responses_enabled(root:std.json.DocNode)->bool {

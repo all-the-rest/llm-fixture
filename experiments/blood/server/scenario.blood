@@ -31,6 +31,7 @@ struct ReplyPlan {
     completion: u64 = 0u64
     has_usage: bool = false
     chunk_delay: u64 = 0u64
+    eof: bool = false
 }
 fn fragments(n:std.json.DocNode,key:str)->Vec<str> {
     let out=Vec.new<str>()
@@ -48,8 +49,9 @@ fn valid_fragments(n:std.json.DocNode,key:str)->bool {
     true
 }
 fn valid_reply_plan(reply:std.json.DocNode)->bool {
-    if !only(reply,["text","reasoning","tools","finish","usage","chunkDelayMS","status","retryAfter"]) || !valid_fragments(reply,"text") || !valid_fragments(reply,"reasoning") { return false }
+    if !only(reply,["text","reasoning","tools","finish","usage","chunkDelayMS","status","retryAfter","fault"]) || !valid_fragments(reply,"text") || !valid_fragments(reply,"reasoning") { return false }
     for key in ["status","retryAfter"] {if reply.get(key) is .Some(v) {if v.as_u64().is_none() {return false}}}
+    if reply.get("fault") is .Some(fault) { if fault.as_str() != .Some("eof") && fault.as_str() != .Some("") { return false } }
     let status=int_field(reply,"status")
     let retry=int_field(reply,"retryAfter")
     if (status!=0 && (status<400 || status>599)) || retry>60 || (retry>0 && status==0) {return false}
@@ -76,7 +78,7 @@ fn valid_reply_plan(reply:std.json.DocNode)->bool {
         }
     }
     if status>0 {
-        if count!=0 || !str_field(reply,"finish").is_empty() || int_field(reply,"chunkDelayMS")!=0 {return false}
+        if count!=0 || !str_field(reply,"fault").is_empty() || !str_field(reply,"finish").is_empty() || int_field(reply,"chunkDelayMS")!=0 {return false}
         if reply.get("usage") is .Some(u) {if !u.is_null() {return false}}
     }
     if count>128 || (13+count+2*tool_count)*int_field(reply,"chunkDelayMS")>210000 { return false }
@@ -95,7 +97,7 @@ fn reply_plan(reply:std.json.DocNode)->ReplyPlan {
     }
     let finish=str_field(reply,"finish")
     if finish.is_empty() { finish=if tools.is_empty() {"stop"} else {"tool_calls"} }
-    let plan=ReplyPlan {text:fragments(reply,"text"),reasoning:fragments(reply,"reasoning"),tools:move tools,finish:move finish,chunk_delay:int_field(reply,"chunkDelayMS")}
+    let plan=ReplyPlan {eof:str_field(reply,"fault")=="eof",text:fragments(reply,"text"),reasoning:fragments(reply,"reasoning"),tools:move tools,finish:move finish,chunk_delay:int_field(reply,"chunkDelayMS")}
     if reply.get("usage") is .Some(u) { plan.has_usage=true; plan.prompt=int_field(u,"prompt");plan.completion=int_field(u,"completion") }
     plan
 }
@@ -132,6 +134,7 @@ fn validate_scenario(doc: std.json.Doc) -> bool {
         let .Some(reply)=step.get("reply") else { return false }
         if api=="decision" {if !valid_decision_reply(reply){return false}}
         else if !valid_reply_plan(reply) {return false}
+        if str_field(reply,"fault")=="eof" && !capability(n,"streaming") { return false }
         if !capability(n,"tools") {if reply.get("tools") is .Some(t) {if t.len()!=0 {return false}}}
     }
     true
@@ -185,6 +188,12 @@ fn matches_step(step: std.json.DocNode, req: std.json.DocNode, api: str, model: 
     let allowed=str_field(step,"api")
     if api=="decision" && allowed!="decision" {return false}
     if allowed!="" && allowed!=api { return false }
+    if step.get("reply") is .Some(reply) {
+        if str_field(reply,"fault")=="eof" {
+            let .Some(flag)=req.get("stream") else { return false }
+            if flag.as_bool()!=.Some(true) { return false }
+        }
+    }
     let .Some(pred)=step.get("match") else { return false }
     let fields=pred.fields()
     while fields.next(pred) is .Some(field) {

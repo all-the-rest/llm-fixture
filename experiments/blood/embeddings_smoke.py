@@ -1,5 +1,5 @@
 """Public deterministic fixture math; no provider/model calls."""
-import base64, json, struct, subprocess, sys, tempfile, time, urllib.request, urllib.error
+import base64, hashlib, json, struct, subprocess, sys, tempfile, time, urllib.request, urllib.error
 from pathlib import Path
 from smoke import port
 
@@ -11,6 +11,14 @@ def fetch(base,path,body=None):
     with OPENER.open(req,timeout=10) as response: return json.load(response)
 
 def bits(values): return b''.join(struct.pack('<f',v) for v in values)
+def expected_bits(text, dimension):
+    """Independent public fixture algorithm for edge-case samples."""
+    seed = hashlib.sha256(text.encode("utf-8")).digest()
+    values = []
+    for block in range((dimension + 7) // 8):
+        digest = hashlib.sha256(seed + struct.pack(">I", block)).digest()
+        values.extend(n / 2147483647.5 - 1 for n in struct.unpack(">8I", digest))
+    return bits(values[:dimension])
 def run(binary,file):
     p=port();base=f'http://127.0.0.1:{p}'
     with subprocess.Popen([str(binary),'-scenario',str(file),'-listen',f'127.0.0.1:{p}'],stdout=subprocess.DEVNULL,stderr=subprocess.PIPE) as process:
@@ -39,12 +47,22 @@ def run(binary,file):
             assert len(base64.b64decode(default))==48 and base64.b64decode(default)[:32]==base64.b64decode(expected[0])
             single=fetch(base,'/v1/embeddings',{'model':'fixture','input':'same','dimensions':6,'encoding_format':'float'})['data'][0]['embedding']
             assert bits(single)==base64.b64decode(expected[0])[:24]
+            batch = ["", "Grüße 🌈", "é", "e\u0301"] + [f"fixture-{i}" for i in range(60)]
+            maximum = fetch(base, "/v1/embeddings", {"model": "fixture", "input": batch, "dimensions": 12})
+            assert [e["index"] for e in maximum["data"]] == list(range(64))
+            assert [bits(e["embedding"]) for e in maximum["data"]] == [expected_bits(s, 12) for s in batch]
+            # Null optional fields use the same default as omitted fields.
+            null_defaults = fetch(base, "/v1/embeddings", {"model": "fixture", "input": "", "dimensions": None, "encoding_format": None})
+            assert bits(null_defaults["data"][0]["embedding"]) == expected_bits("", 12)
             for bad,code in [
                 ({"model":"other","input":"same"},"invalid_model"),
                 ({"model":"fixture","input":"same","dimensions":13},"invalid_dimensions"),
                 ({"model":"fixture","input":"same","dimensions":0},"invalid_dimensions"),
                 ({"model":"fixture","input":"same","encoding_format":"other"},"unsupported_encoding"),
                 ({"model":"fixture","input":[]},"batch_size"),
+                ({"model":"fixture","input":["fixture"] * 65},"batch_size"),
+                ({"model":"fixture","input":"same","dimensions":True},"invalid_dimensions"),
+                ({"model":"fixture","input":"same","dimensions":6.5},"invalid_dimensions"),
                 ({"model":"fixture","input":[1]},"invalid_input"),
             ]:
                 try:

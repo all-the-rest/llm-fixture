@@ -15,6 +15,11 @@ requests in the reactor batch. Do not infer completion from queued bytes
 or elapsed time. See the pinned implementation in
 [exchange.blood](https://github.com/anomalyco/blood/blob/v0.0.30/pkg/http/server/exchange.blood)
 and [app_service.blood](https://github.com/anomalyco/blood/blob/v0.0.30/pkg/http/server/app_service.blood).
+Intentional `fault: "eof"` scripts close the HTTP stream normally after the
+ordinary nonterminal frames, without chat finish/usage/[DONE], Anthropic
+message_delta/message_stop, or the Responses final status event. Nonstream
+requests cannot consume a fault step; the matched stream consumes it once.
+Hang faults and initial delay remain unsupported.
 Matched ordinary scripted HTTP error replies use bounded status codes and
 Retry-After with protocol-specific JSON; they consume exactly one step.
 Ordinary capability switches control APIs, streaming and tool-shaped
@@ -34,7 +39,7 @@ Embeddings use public deterministic fixture math (not a model), accept bounded
 string batches, and never consume sequential scenario steps. Fixtures emit tool calls
 but never execute any of them. Unsupported scenario features are refused
 before binding. Keep Go for initial
-reply delays, fault/hang, stored Responses and continuation, and
+reply delays, hang faults, stored Responses and continuation, and
 Docker use until complete native parity is established. This is not a full
 replacement. No real input, credentials or provider calls are needed.
 
@@ -62,6 +67,7 @@ python3 responses_smoke.py target/llm-fixture-blood
 python3 errors_smoke.py target/llm-fixture-blood
 python3 capabilities_smoke.py target/llm-fixture-blood
 python3 images_smoke.py target/llm-fixture-blood
+python3 eof_smoke.py target/llm-fixture-blood
 python3 decision_smoke.py target/llm-fixture-blood
 ```
 
