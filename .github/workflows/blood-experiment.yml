@@ -78,6 +78,36 @@ jobs:
           for smoke in smoke.py tools_smoke.py anthropic_tools_smoke.py embeddings_smoke.py responses_smoke.py errors_smoke.py capabilities_smoke.py images_smoke.py eof_smoke.py; do
             python "$smoke" target/llm-fixture-blood-linux-x86_64 "$RUNNER_TEMP/llm-fixture-go"
           done
+      # Only read the immutable synthetic fixture files, never run consumer scripts.
+      - name: Checkout pinned Hans synthetic fixtures
+        if: matrix.target == 'linux-x86_64'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: all-the-rest/hans
+          ref: 52989e5369e5343ed91fb7ced0e12f2abb30b35f
+          path: .consumer-fixture-sources/hans
+          sparse-checkout: tests/fixtures/llm-fixture
+          persist-credentials: false
+      - name: Checkout pinned OpenChat synthetic fixture source
+        if: matrix.target == 'linux-x86_64'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: all-the-rest/openchat
+          ref: 591209da83f77ab64d2c22386e9a7ecbe8ace0e8
+          path: .consumer-fixture-sources/openchat
+          sparse-checkout: deploy/test/llm-fixture
+          persist-credentials: false
+      - name: Compare pinned consumer fixture wire contracts
+        if: matrix.target == 'linux-x86_64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python experiments/blood/consumer_wire_smoke.py \
+            --hans-openai .consumer-fixture-sources/hans/tests/fixtures/llm-fixture/openai.json \
+            --hans-anthropic .consumer-fixture-sources/hans/tests/fixtures/llm-fixture/anthropic.json \
+            --openchat-run .consumer-fixture-sources/openchat/deploy/test/llm-fixture/run.sh \
+            --blood experiments/blood/target/llm-fixture-blood-linux-x86_64 \
+            --go "$RUNNER_TEMP/llm-fixture-go"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: llm-fixture-blood-${{ matrix.target }}

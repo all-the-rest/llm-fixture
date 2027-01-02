@@ -111,7 +111,9 @@ should be published. Intel macOS lacks a pinned official compiler archive.
 
 ## Pinned consumer wire comparison
 
-The optional `consumer_wire_smoke.py` compares the actual Blood and Go
+The Linux x86_64 experimental CI now also runs `consumer_wire_smoke.py` after
+the ordinary Go wire comparisons, using pinned consumer checkouts without
+executing their scripts. The same test can be run locally and compares the actual Blood and Go
 executables against the unchanged synthetic scenario corpus from Hans v0.21.0
 (commit `52989e5369e5343ed91fb7ced0e12f2abb30b35f`) and the single-step
 scenario defined in OpenChat commit
