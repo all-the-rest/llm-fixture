@@ -89,32 +89,19 @@ priv layer FixtureHttp(move scenario: std.json.Doc): http.App {
         response
     }
 }
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let args=std.os.args()
-    if args.len()!=2 && args.len()!=4 { return 2u8 }
-    let file: str=""
-    let port=8080u16
-    for i in 0..(args.len()/2) {
-        let key=args[2*i]
-        let value=args[2*i+1]
-        if key=="-scenario" && file.is_empty() { file=value.clone() }
-        else if key=="-listen" {
-            let parts=std.text.split(value,":")
-            if parts.len()!=2 || parts[0]!="127.0.0.1" { return 2u8 }
-            port=std.num.parse_u16(parts[1]) catch { std.Malformed { .. } | std.Overflow { .. } => return 2u8 }
-            if port==0 { return 2u8 }
-        } else { return 2u8 }
-    }
-    if file.is_empty() { return 2u8 }
-    let bytes=std.sys.Fs.read_regular_bounded_nofollow(file,1048576) catch { std.sys.IoError { .. } => return 2u8 }
-    let scenario=std.json.Doc.parse_bytes(bytes.view_of()) catch { std.json.Bad { .. } => return 2u8 }
-    if !validate_scenario(scenario) { return 2u8 }
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let args=parse_startup(std.os.args())
+    if !args.run { return report_startup(args.message,args.status) }
+    let bytes=std.sys.Fs.read_regular_bounded_nofollow(args.file,1048576) catch { std.sys.IoError { .. } => return report_startup("Cannot read bounded regular scenario file",1u8) }
+    let scenario=std.json.Doc.parse_bytes(bytes.view_of()) catch { std.json.Bad { .. } => return report_startup("Invalid scenario JSON",1u8) }
+    if !validate_scenario(scenario) { return report_startup("Unsupported or invalid scenario",1u8) }
+    let port=args.port
     provide { FixtureHttp(move scenario), Progressive, http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
         http.serve_exchange(port,http.ServeOptions {tick_ms:.Some(10u64),max_conns:64u64,config:http.Config {max_body:1048576u64,max_head:16384u64,idle_ms:10000u64,write_ms:240000u64}}) catch {
             std.sys.IoError { .. } | http.RouteConflict.Duplicate { .. } |
             http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } |
             http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } |
-            http.RouteConflict.BacktrackLimitExceeded { .. } => return 1u8
+            http.RouteConflict.BacktrackLimitExceeded { .. } => return report_startup("Could not serve local fixture",1u8)
         }
     }
     0u8

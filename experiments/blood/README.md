@@ -50,7 +50,21 @@ with the official checksum for the selected platform. The lock pins the
 official Blood packages at commit c28f09053cb2fdabfd3bd6ee6aa8222ad3614309.
 The HTTP package declares transitive compile-time capabilities (including
 TLS); the experiment only uses its plain HTTP loopback server and makes no
-outbound request. Do not bind it publicly. From this directory:
+outbound request. Do not bind it publicly.
+
+The native executable accepts `-scenario FILE` and optional
+`-listen 127.0.0.1:PORT` (default 8080), including single/double-dash flags
+and separate/equals values in either order. The standalone `-h`,
+`-help`, and `--help` print usage and exit 0. Missing scenario and
+unreadable/invalid/unsupported scenario files exit 1 with fixed diagnostics;
+unknown, malformed, duplicate or positional arguments exit 2. Unlike Go's
+more permissive flag parser, this intentionally rejects duplicates,
+positional operands and all addresses other than literal IPv4 loopback,
+including port 0. Use the equals form for a path starting with a dash.
+File reads remain bounded regular-file nofollow reads.
+No argument or scenario path is echoed in error diagnostics.
+
+From this directory:
 
 ```sh
 blood pkg fetch
@@ -59,6 +73,7 @@ blood --frozen lint
 blood --frozen test --engine native
 mkdir -p target
 blood --frozen build llm_fixture.main -o target/llm-fixture-blood
+python3 startup_smoke.py target/llm-fixture-blood
 python3 smoke.py target/llm-fixture-blood
 python3 tools_smoke.py target/llm-fixture-blood
 python3 anthropic_tools_smoke.py target/llm-fixture-blood

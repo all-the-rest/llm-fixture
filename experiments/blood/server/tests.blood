@@ -170,3 +170,34 @@ test "eof is a streaming-only matched reply without protocol completion" {
     let error=std.json.Doc.parse("{\"version\":1,\"model\":\"fixture\",\"steps\":[{\"name\":\"a\",\"match\":{\"/model\":\"fixture\"},\"reply\":{\"status\":503,\"fault\":\"eof\"}}]}")?
     assert !validate_scenario(error)
 }
+
+test "startup accepts ordinary local flag forms without broadening the bind address" {
+    let a=parse_startup(["-scenario","fixture.json"])
+    assert a.run && a.file=="fixture.json" && a.port==8080u16
+    let b=parse_startup(["--listen=127.0.0.1:12345","--scenario=synthetic fixture=a.json"])
+    assert b.run && b.file=="synthetic fixture=a.json" && b.port==12345u16
+    let c=parse_startup(["--scenario","fixture.json","-listen","127.0.0.1:65535"])
+    assert c.run && c.port==65535u16
+    let d=parse_startup(["-scenario=-fixture.json","-listen=127.0.0.1:00080"])
+    assert d.run && d.file=="-fixture.json" && d.port==80u16
+    assert loopback_port("0.0.0.0:8080").is_none()
+    assert loopback_port("localhost:8080").is_none()
+    assert loopback_port("127.0.0.2:8080").is_none()
+    assert loopback_port("127.0.0.1:0").is_none()
+    assert loopback_port("127.0.0.1:65536").is_none()
+    assert loopback_port("127.0.0.1:+80").is_none()
+}
+
+test "startup rejects duplicate and malformed flags before file access" {
+    let missing=parse_startup([])
+    assert !missing.run && missing.status==1u8 && missing.message=="-scenario is required"
+    let help=parse_startup(["--help"])
+    assert !help.run && help.status==0u8 && help.message.contains("Usage:")
+    let empty=parse_startup(["-scenario="])
+    assert !empty.run && empty.status==1u8
+    let invalid: Vec<Vec<str>>=[["-scenario=", "--scenario=duplicate"], ["--listen=127.0.0.1:80","-listen=127.0.0.1:81"], ["-scenario","--listen"], ["-scenario"], ["junk"], ["-scenario=f","positional"]]
+    for args in invalid {
+        let rejected=parse_startup(args)
+        assert !rejected.run && rejected.status==2u8
+    }
+}

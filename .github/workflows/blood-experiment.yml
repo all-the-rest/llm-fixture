@@ -54,6 +54,7 @@ jobs:
           blood --frozen test --engine native
           mkdir -p target
           blood --frozen build llm_fixture.main -o target/llm-fixture-blood-${{ matrix.target }}${{ matrix.suffix }}
+          python startup_smoke.py target/llm-fixture-blood-${{ matrix.target }}${{ matrix.suffix }}
           python smoke.py target/llm-fixture-blood-${{ matrix.target }}${{ matrix.suffix }}
           python tools_smoke.py target/llm-fixture-blood-${{ matrix.target }}${{ matrix.suffix }}
           python anthropic_tools_smoke.py target/llm-fixture-blood-${{ matrix.target }}${{ matrix.suffix }}
@@ -75,7 +76,7 @@ jobs:
           go version
           go build -trimpath -o "$RUNNER_TEMP/llm-fixture-go" .
           cd experiments/blood
-          for smoke in smoke.py tools_smoke.py anthropic_tools_smoke.py embeddings_smoke.py responses_smoke.py errors_smoke.py capabilities_smoke.py images_smoke.py eof_smoke.py; do
+          for smoke in startup_smoke.py smoke.py tools_smoke.py anthropic_tools_smoke.py embeddings_smoke.py responses_smoke.py errors_smoke.py capabilities_smoke.py images_smoke.py eof_smoke.py; do
             python "$smoke" target/llm-fixture-blood-linux-x86_64 "$RUNNER_TEMP/llm-fixture-go"
           done
       # Only read the immutable synthetic fixture files, never run consumer scripts.
