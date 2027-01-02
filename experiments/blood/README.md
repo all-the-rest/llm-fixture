@@ -62,6 +62,7 @@ python3 responses_smoke.py target/llm-fixture-blood
 python3 errors_smoke.py target/llm-fixture-blood
 python3 capabilities_smoke.py target/llm-fixture-blood
 python3 images_smoke.py target/llm-fixture-blood
+python3 decision_smoke.py target/llm-fixture-blood
 ```
 
 On Windows use the executable suffix `.exe`. To compare to the unmodified
@@ -77,6 +78,9 @@ timing for explicit no-store replies and incomplete reasons. The scripted
 error smoke compares exact JSON, HTTP status, Retry-After and step state.
 Capability smoke compares the snapshot, HTTP status and error code/type for
 ordinary disabled calls and confirms they leave the scenario state untouched.
+The Decision smoke checks the opt-in synthetic label-only extension, exact
+JSON/usage, disabled and invalid requests without consumption, then ordinary
+chat state. It accepts only the Blood binary (not a Go comparison).
 The opaque-image smoke compares synthetic supplied metadata in chat,
 Anthropic, Responses and function-result content; no actual images are read. The Go production build and existing workflows
 are unchanged. Both servers are run on 127.0.0.1 only by the smoke script.
