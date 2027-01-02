@@ -1,0 +1,75 @@
+namespace llm_fixture
+
+struct Startup {
+    run: bool = false,
+    file: str = "",
+    addr: u32 = http.LOOPBACK,
+    port: u16 = 8080u16,
+    message: str = "",
+    status: u8 = 0u8,
+}
+
+const STARTUP_USAGE: str = "Usage: llm-fixture -scenario FILE [-listen 127.0.0.1:PORT]\n  -scenario  Path to bounded, read-only scenario JSON\n  -listen    Test-only 127.0.0.1 (default port 8080) or explicit 0.0.0.0:PORT\n  -h, --help Show this help\n"
+
+fn report_startup(message: str, status: u8) -> u8 needs { std.sys.Stdio } {
+    // All callers use fixed diagnostics; never echo file paths or argv.
+    std.sys.Stdio.eprintln(message)
+    status
+}
+
+fn startup_failure(message: str, status: u8 = 2u8) -> Startup {
+    Startup { message:message.clone(), status }
+}
+
+fn listen_port(value: str, host:str) -> Option<u16> {
+    let parts=std.text.split(value,":")
+    if parts.len()!=2 || parts[0]!=host || parts[1].is_empty() { return .None }
+    for i in 0..parts[1].len() {
+        if !std.text.is_ascii_digit(std.text.byte(parts[1],i)) { return .None }
+    }
+    let port=std.num.parse_u16(parts[1]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if port==0 { return .None }
+    .Some(port)
+}
+
+fn parse_startup(args: Vec<str>) -> Startup {
+    if args.len()==1 && (args[0]=="-h" || args[0]=="--help" || args[0]=="-help") {
+        return Startup { message:STARTUP_USAGE }
+    }
+    // Both flags have one value. Accept the ordinary Go single/double-dash
+    // and inline/separate forms, but reject repeats and positional arguments.
+    if args.len()>4 { return startup_failure("Too many arguments") }
+    let file: str=""
+    let scenario_seen=false
+    let listen_seen=false
+    let addr=http.LOOPBACK
+    let port=8080u16
+    let i=0u64
+    while i<args.len() {
+        let pair=std.text.splitn(args[i],"=",2u64)
+        let key=pair[0]
+        if key!="-scenario" && key!="--scenario" && key!="-listen" && key!="--listen" {
+            return startup_failure("Unknown argument; use --help")
+        }
+        let value=if pair.len()==2 { pair[1].clone() } else {
+            i+=1
+            if i>=args.len() || args[i].starts_with("-") { return startup_failure("Missing flag value") }
+            args[i].clone()
+        }
+        if key=="-scenario" || key=="--scenario" {
+            if scenario_seen { return startup_failure("Duplicate -scenario") }
+            scenario_seen=true
+            file=value
+        } else {
+            if listen_seen { return startup_failure("Duplicate -listen") }
+            listen_seen=true
+            let host=if value.starts_with("0.0.0.0:") {"0.0.0.0"} else {"127.0.0.1"}
+            if host=="0.0.0.0" {addr=http.ANY_ADDR}
+            let .Some(parsed)=listen_port(value,host) else { return startup_failure("Listen address must be 127.0.0.1 or 0.0.0.0 with a port from 1 to 65535") }
+            port=parsed
+        }
+        i+=1
+    }
+    if file.is_empty() { return startup_failure("-scenario is required",1u8) }
+    Startup { run:true, file, addr, port }
+}

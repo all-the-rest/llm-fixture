@@ -1,0 +1,117 @@
+name: Blood experimental native CLI
+on:
+  push:
+    branches: [experiment/blood-native-cli]
+    paths: ['experiments/blood/**', '.github/workflows/blood-experiment.yml']
+  pull_request:
+    paths: ['experiments/blood/**', '.github/workflows/blood-experiment.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: linux-x86_64
+            suffix: ''
+          - runner: ubuntu-24.04-arm
+            target: linux-arm64
+            suffix: ''
+          - runner: macos-15
+            target: macos-arm64
+            suffix: ''
+          - runner: windows-latest
+            target: windows-x86_64
+            suffix: '.exe'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install native linker on Linux
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-19
+          echo /usr/lib/llvm-19/bin >> "$GITHUB_PATH"
+      - name: Install pinned compiler
+        run: python experiments/blood/install_toolchain.py ${{ matrix.target }} "${{ runner.temp }}/blood-fixture"
+      - name: Verify native compiler
+        run: blood --version
+      - name: Build and verify
+        shell: bash
+        working-directory: experiments/blood
+        run: |
+          set -euo pipefail
+          blood pkg fetch
+          blood --frozen check
+          blood --frozen lint
+          blood --frozen test --engine native
+          mkdir -p target
+          blood --frozen build llm_fixture.main -o target/llm-fixture-blood-${{ matrix.target }}${{ matrix.suffix }}
+          python startup_smoke.py target/llm-fixture-blood-${{ matrix.target }}${{ matrix.suffix }}
+          python smoke.py target/llm-fixture-blood-${{ matrix.target }}${{ matrix.suffix }}
+          python tools_smoke.py target/llm-fixture-blood-${{ matrix.target }}${{ matrix.suffix }}
+          python anthropic_tools_smoke.py target/llm-fixture-blood-${{ matrix.target }}${{ matrix.suffix }}
+          python embeddings_smoke.py target/llm-fixture-blood-${{ matrix.target }}${{ matrix.suffix }}
+          python responses_smoke.py target/llm-fixture-blood-${{ matrix.target }}${{ matrix.suffix }}
+          python errors_smoke.py target/llm-fixture-blood-${{ matrix.target }}${{ matrix.suffix }}
+          python capabilities_smoke.py target/llm-fixture-blood-${{ matrix.target }}${{ matrix.suffix }}
+          python images_smoke.py target/llm-fixture-blood-${{ matrix.target }}${{ matrix.suffix }}
+          python eof_smoke.py target/llm-fixture-blood-${{ matrix.target }}${{ matrix.suffix }}
+          python delay_hang_smoke.py target/llm-fixture-blood-${{ matrix.target }}${{ matrix.suffix }}
+          python decision_smoke.py target/llm-fixture-blood-${{ matrix.target }}${{ matrix.suffix }}
+          python -c "import hashlib,pathlib; p=pathlib.Path('target/llm-fixture-blood-${{ matrix.target }}${{ matrix.suffix }}'); p.with_suffix(p.suffix+'.sha256').write_text(hashlib.sha256(p.read_bytes()).hexdigest()+'  '+p.name+'\n')"
+      - name: Compare ordinary fixture wire responses against Go
+        if: matrix.target == 'linux-x86_64'
+        shell: bash
+        env:
+          GOTOOLCHAIN: go1.25.0
+        run: |
+          set -euo pipefail
+          go version
+          go build -trimpath -o "$RUNNER_TEMP/llm-fixture-go" .
+          cd experiments/blood
+          for smoke in startup_smoke.py smoke.py tools_smoke.py anthropic_tools_smoke.py embeddings_smoke.py responses_smoke.py errors_smoke.py capabilities_smoke.py images_smoke.py eof_smoke.py delay_hang_smoke.py; do
+            python "$smoke" target/llm-fixture-blood-linux-x86_64 "$RUNNER_TEMP/llm-fixture-go"
+          done
+      # Only read the immutable synthetic fixture files, never run consumer scripts.
+      - name: Checkout pinned Hans synthetic fixtures
+        if: matrix.target == 'linux-x86_64'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: all-the-rest/hans
+          ref: 52989e5369e5343ed91fb7ced0e12f2abb30b35f
+          path: .consumer-fixture-sources/hans
+          sparse-checkout: tests/fixtures/llm-fixture
+          persist-credentials: false
+      - name: Checkout pinned OpenChat synthetic fixture source
+        if: matrix.target == 'linux-x86_64'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: all-the-rest/openchat
+          ref: 591209da83f77ab64d2c22386e9a7ecbe8ace0e8
+          path: .consumer-fixture-sources/openchat
+          sparse-checkout: deploy/test/llm-fixture
+          persist-credentials: false
+      - name: Compare pinned consumer fixture wire contracts
+        if: matrix.target == 'linux-x86_64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python experiments/blood/consumer_wire_smoke.py \
+            --hans-openai .consumer-fixture-sources/hans/tests/fixtures/llm-fixture/openai.json \
+            --hans-anthropic .consumer-fixture-sources/hans/tests/fixtures/llm-fixture/anthropic.json \
+            --openchat-run .consumer-fixture-sources/openchat/deploy/test/llm-fixture/run.sh \
+            --blood experiments/blood/target/llm-fixture-blood-linux-x86_64 \
+            --go "$RUNNER_TEMP/llm-fixture-go"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: llm-fixture-blood-${{ matrix.target }}
+          path: experiments/blood/target/llm-fixture-blood-${{ matrix.target }}*
+          if-no-files-found: error

@@ -1,0 +1,143 @@
+namespace llm_fixture
+fn response_event(mut body:str, mut seq:u64, kind:str, fields:str) {
+    body.push("event: "); body.push(kind); body.push("\n")
+    sse(mut body,"{\"type\":${quoted(kind)},\"sequence_number\":${seq}${fields}}")
+    seq+=1
+}
+fn response_text_part(text:str)->str { "{\"type\":\"output_text\",\"text\":${quoted(text)},\"annotations\":[],\"logprobs\":[]}" }
+fn response_summary_part(text:str)->str { "{\"type\":\"summary_text\",\"text\":${quoted(text)}}" }
+fn response_reasoning(id:str,summary:str)->str { "{\"type\":\"reasoning\",\"id\":${quoted(id)},\"summary\":${summary}}" }
+fn response_message(id:str,status:str,content:str)->str { "{\"type\":\"message\",\"id\":${quoted(id)},\"status\":${quoted(status)},\"role\":\"assistant\",\"content\":${content}}" }
+struct FunctionFields { id:str, call_id:str, name:str, status:str, args:str }
+fn response_function(f:FunctionFields)->str { "{\"type\":\"function_call\",\"id\":${quoted(f.id)},\"call_id\":${quoted(f.call_id)},\"name\":${quoted(f.name)},\"arguments\":${quoted(f.args)},\"status\":${quoted(f.status)}}" }
+struct ResponseFields { previous:str, id:str, model:str, status:str, items:str, usage:str, incomplete:str }
+fn response_root(r:ResponseFields)->str {
+    "{\"id\":${quoted(r.id)},\"object\":\"response\",\"created_at\":0,\"status\":${quoted(r.status)},\"model\":${quoted(r.model)},\"output\":${r.items},\"parallel_tool_calls\":true,\"tool_choice\":\"auto\",\"tools\":[],\"previous_response_id\":${r.previous},\"incomplete_details\":${r.incomplete},\"error\":null,\"usage\":${r.usage}}"
+}
+fn responses_plan(model:str,id:str,n:u64,p:ReplyPlan,stream:bool,previous:str)->http.Response {
+    let rid="rs_${id}"
+    let mid="msg_fixture_${n}"
+    let reasoning=std.text.join(p.reasoning,"")
+    let text=std.text.join(p.text,"")
+    let items=Vec.new<str>()
+    let reason_part=response_summary_part(reasoning)
+    let text_part=response_text_part(text)
+    if !p.reasoning.is_empty() { items.push(response_reasoning(rid,"[${reason_part}]")) }
+    if !p.text.is_empty() { items.push(response_message(mid,"completed","[${text_part}]")) }
+    for i in 0..p.tools.len() {
+        let t=p.tools[i]
+        items.push(response_function(FunctionFields {id:"fc_${n}_${i}",call_id:t.id.clone(),name:t.name.clone(),status:"completed",args:std.text.join(t.args,"")}))
+    }
+    let status=if p.finish=="length" || p.finish=="content_filter" {"incomplete"} else {"completed"}
+    let incomplete=if p.finish=="length" {"{\"reason\":\"max_output_tokens\"}"} else if p.finish=="content_filter" {"{\"reason\":\"content_filter\"}"} else {"null"}
+    let usage="{\"input_tokens\":${p.prompt},\"input_tokens_details\":{\"cached_tokens\":0},\"output_tokens\":${p.completion},\"output_tokens_details\":{\"reasoning_tokens\":0},\"total_tokens\":${p.prompt+p.completion}}"
+    let final_response=response_root(ResponseFields {previous:previous.clone(),id:id.clone(),model:model.clone(),status:status.clone(),items:"[${std.text.join(items,",")}]",usage,incomplete:incomplete.clone()})
+    if !stream { return http.Response.text(200u16,final_response).with_content_type("application/json") }
+    let body:str=""
+    let seq=0u64
+    let index=0u64
+    let start=response_root(ResponseFields {previous:previous.clone(),id:id.clone(),model:model.clone(),status:"in_progress",items:"[]",usage:"null",incomplete:incomplete.clone()})
+    response_event(mut body,mut seq,"response.created",",\"response\":${start}")
+    response_event(mut body,mut seq,"response.in_progress",",\"response\":${start}")
+    if !p.reasoning.is_empty() {
+        let fields=",\"output_index\":${index},\"item_id\":${quoted(rid)},\"summary_index\":0"
+        let added=response_reasoning(rid,"[]")
+        response_event(mut body,mut seq,"response.output_item.added",",\"output_index\":${index},\"item\":${added}")
+        response_event(mut body,mut seq,"response.reasoning_summary_part.added","${fields},\"part\":${response_summary_part("")}")
+        for f in p.reasoning { response_event(mut body,mut seq,"response.reasoning_summary_text.delta","${fields},\"delta\":${quoted(f)}") }
+        response_event(mut body,mut seq,"response.reasoning_summary_text.done","${fields},\"text\":${quoted(reasoning)}")
+        response_event(mut body,mut seq,"response.reasoning_summary_part.done","${fields},\"part\":${reason_part}")
+        response_event(mut body,mut seq,"response.output_item.done",",\"output_index\":${index},\"item\":${items[index]}")
+        index+=1
+    }
+    if !p.text.is_empty() {
+        let fields=",\"output_index\":${index},\"item_id\":${quoted(mid)},\"content_index\":0"
+        let added=response_message(mid,"in_progress","[]")
+        response_event(mut body,mut seq,"response.output_item.added",",\"output_index\":${index},\"item\":${added}")
+        response_event(mut body,mut seq,"response.content_part.added","${fields},\"part\":${response_text_part("")}")
+        for f in p.text { response_event(mut body,mut seq,"response.output_text.delta","${fields},\"delta\":${quoted(f)},\"logprobs\":[]") }
+        response_event(mut body,mut seq,"response.output_text.done","${fields},\"text\":${quoted(text)},\"logprobs\":[]")
+        response_event(mut body,mut seq,"response.content_part.done","${fields},\"part\":${text_part}")
+        response_event(mut body,mut seq,"response.output_item.done",",\"output_index\":${index},\"item\":${items[index]}")
+        index+=1
+    }
+    for i in 0..p.tools.len() {
+        let t=p.tools[i]
+        let fid="fc_${n}_${i}"
+        let fields=",\"output_index\":${index},\"item_id\":${quoted(fid)}"
+        let added=response_function(FunctionFields {id:fid,call_id:t.id.clone(),name:t.name.clone(),status:"in_progress",args:""})
+        response_event(mut body,mut seq,"response.output_item.added",",\"output_index\":${index},\"item\":${added}")
+        for f in t.args { response_event(mut body,mut seq,"response.function_call_arguments.delta","${fields},\"delta\":${quoted(f)}") }
+        response_event(mut body,mut seq,"response.function_call_arguments.done","${fields},\"arguments\":${quoted(std.text.join(t.args,""))}")
+        response_event(mut body,mut seq,"response.output_item.done",",\"output_index\":${index},\"item\":${items[index]}")
+        index+=1
+    }
+    if !p.eof { response_event(mut body,mut seq,"response.${status}",",\"response\":${final_response}") }
+    http.Response.text(200u16,move body).with_content_type("text/event-stream").with_header("Cache-Control","no-cache").with_header("X-Accel-Buffering","no")
+}
+fn responses_enabled(root:std.json.DocNode)->bool {
+    capability(root,"responses")
+}
+@derive(Copy)
+struct ResponsePartOptions { tool_output:bool = false, images_enabled:bool = true }
+fn response_text_parts(parts:std.json.DocNode,opts:ResponsePartOptions)->bool {
+    if !parts.is_array() {return false}
+    for i in 0..parts.len() {
+        let .Some(p)=parts.at(i) else {return false}
+        let kind=str_field(p,"type")
+        if kind=="input_image" {if !opts.images_enabled || !opaque_image_uri(str_field(p,"image_url")){return false};continue}
+        if opts.tool_output {if kind!="input_text" {return false}}
+        else if kind!="text" && kind!="input_text" && kind!="output_text" {return false}
+        let .Some(t)=p.get("text") else {return false}
+        if !t.is_str() {return false}
+    }
+    true
+}
+@derive(Copy)
+struct ResponseInputOptions { tools_enabled:bool = true, images_enabled:bool = true }
+fn response_options_valid(req:std.json.DocNode,tools:bool)->bool {
+    if !tools_option_valid(req,tools){return false}
+    if req.get("conversation") is .Some(c) {if !c.is_null(){return false}}
+    if req.get("background") is .Some(b) {if b.as_bool()==.Some(true){return false}}
+    true
+}
+fn response_input_error(req:std.json.DocNode,opts:ResponseInputOptions)->str {
+    let .Some(input)=req.get("input") else {return "input required"}
+    if input.is_str() {return ""}
+    if !input.is_array() {return "input required"}
+    for i in 0..input.len() {
+        let .Some(p)=input.at(i) else {return "invalid input item"}
+        if !p.is_object() {return "invalid input item"}
+        let kind=str_field(p,"type")
+        if kind=="reasoning" {continue}
+        if kind=="function_call" || kind=="function_call_output" {
+            if !opts.tools_enabled {return "invalid or disabled function call item"}
+            let id=str_field(p,"call_id")
+            if id.is_empty() || id.len()>128 {return "invalid or disabled function call item"}
+            if kind=="function_call" {
+                let name=str_field(p,"name")
+                if name.is_empty() || name.len()>128 {return "invalid or disabled function call item"}
+                let args=std.json.Doc.parse(str_field(p,"arguments")) catch {std.json.Bad { .. }=>return "invalid or disabled function call item"}
+                if !args.root().is_object(){return "invalid or disabled function call item"}
+            } else {
+                let .Some(o)=p.get("output") else {return "invalid or disabled function call item"}
+                if !o.is_str() && (!o.is_array() || o.len()==0 || o.len()>128 || !response_text_parts(o,ResponsePartOptions {tool_output:true,images_enabled:opts.images_enabled})) {return "invalid or disabled function call item"}
+            }
+        } else {
+            let .Some(content)=p.get("content") else {return "invalid content"}
+            if !content.is_str() && !response_text_parts(content,ResponsePartOptions {images_enabled:opts.images_enabled}) {return if content.is_array() {"unsupported content part"} else {"invalid content"}}
+        }
+    }
+    ""
+}
+
+// One store per server. Each of at most 1024 scenario steps produces at most one ID.
+priv service Completed {
+    fn has(id:str)->bool
+    fn publish(id:str)
+}
+priv layer ResponseStore: Completed {
+    let ids: std.sync.Shared<std.sync.Mutex<Map<str,bool>>> = std.sync.Shared.new_mutex<Map<str,bool>>(Map.new<str,bool>())
+    fn has(id:str)->bool { ids.with_mutex(|mut xs| xs.get(id) ?? false) }
+    fn publish(id:str) { ids.with_mutex(|mut xs| { xs.insert(id.clone(),true) }) }
+}

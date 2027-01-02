@@ -1,0 +1,250 @@
+namespace llm_fixture
+fn str_field(n: std.json.DocNode, key: str, fallback: str = "") -> str {
+    if n.get(key) is .Some(x) { return x.as_str() ?? fallback.clone() }
+    fallback.clone()
+}
+fn int_field(n: std.json.DocNode, key: str, fallback: u64 = 0u64) -> u64 {
+    if n.get(key) is .Some(x) { return x.as_u64() ?? fallback }
+    fallback
+}
+fn only(n: std.json.DocNode, permitted: Vec<str>) -> bool {
+    if !n.is_object() { return false }
+    let fields = n.fields()
+    while fields.next(n) is .Some(field) {
+        let key = field.key_str()
+        let found = for name in permitted { if name==key { break true } } else { false }
+        if !found { return false }
+    }
+    true
+}
+struct ToolPlan {
+    id: str
+    name: str
+    args: Vec<str>
+}
+struct ReplyPlan {
+    text: Vec<str>
+    reasoning: Vec<str>
+    tools: Vec<ToolPlan>
+    finish: str
+    prompt: u64 = 0u64
+    completion: u64 = 0u64
+    has_usage: bool = false
+    chunk_delay: u64 = 0u64
+    eof: bool = false
+}
+fn optional_field(n:std.json.DocNode,key:str)->Option<std.json.DocNode> {
+    if n.get(key) is .Some(v) { if !v.is_null() { return .Some(v) } }
+    .None
+}
+fn valid_instance(instance:std.json.DocNode)->bool {
+    let .Some(s)=instance.as_str() else { return false }
+    if s.len()>32 { return false }
+    for i in 0..s.len() {
+        let b=std.text.byte(s,i)
+        if !(b>=65 && b<=90 || b>=97 && b<=122 || std.text.is_ascii_digit(b) || b==45 || b==95) { return false }
+    }
+    true
+}
+fn fragments(n:std.json.DocNode,key:str)->Vec<str> {
+    let out=Vec.new<str>()
+    if optional_field(n,key) is .Some(items) { for i in 0..items.len() { if items.at(i) is .Some(item) { out.push(item.as_str() ?? "") } } }
+    out
+}
+fn valid_fragments(n:std.json.DocNode,key:str)->bool {
+    if optional_field(n,key) is .Some(items) {
+        if !items.is_array() || items.len()>128 { return false }
+        for i in 0..items.len() {
+            let .Some(item)=items.at(i) else { return false }
+            if !item.is_null() && !item.is_str() { return false }
+        }
+    }
+    true
+}
+fn valid_reply_plan(reply:std.json.DocNode)->bool {
+    if !only(reply,["text","reasoning","tools","finish","usage","delayMS","chunkDelayMS","status","retryAfter","fault"]) || !valid_fragments(reply,"text") || !valid_fragments(reply,"reasoning") { return false }
+    for key in ["status","retryAfter","delayMS","chunkDelayMS"] {if optional_field(reply,key) is .Some(v) {if v.as_u64().is_none() {return false}}}
+    if optional_field(reply,"fault") is .Some(fault) { if fault.as_str() != .Some("eof") && fault.as_str() != .Some("hang") && fault.as_str() != .Some("") { return false } }
+    let status=int_field(reply,"status")
+    let retry=int_field(reply,"retryAfter")
+    if (status!=0 && (status<400 || status>599)) || retry>60 || (retry>0 && status==0) {return false}
+    let delay=int_field(reply,"delayMS")
+    let chunk=int_field(reply,"chunkDelayMS")
+    if delay>30000 || chunk>1000 { return false }
+    if optional_field(reply,"finish") is .Some(f) {
+        let .Some(v)=f.as_str() else { return false }
+        if v!=""&&v!="stop"&&v!="tool_calls"&&v!="length"&&v!="content_filter" { return false }
+    }
+    let count=fragments(reply,"text").len()+fragments(reply,"reasoning").len()
+    let tool_count=0u64
+    let ids=Set.new<str>()
+    if optional_field(reply,"tools") is .Some(tools) {
+        if !tools.is_array() || tools.len()>128 { return false }
+        tool_count=tools.len()
+        for i in 0..tools.len() {
+            let .Some(tool)=tools.at(i) else { return false }
+            if !only(tool,["id","name","args"]) || !valid_fragments(tool,"args") { return false }
+            let id=str_field(tool,"id")
+            if id.is_empty() || str_field(tool,"name").is_empty() || !ids.insert(id) { return false }
+            let args=fragments(tool,"args")
+            count+=1+args.len()
+            let json=std.json.Doc.parse(std.text.join(args,"")) catch { std.json.Bad { .. } => return false }
+            if !json.root().is_object() { return false }
+        }
+    }
+    if status>0 {
+        if count!=0 || !str_field(reply,"fault").is_empty() || !str_field(reply,"finish").is_empty() {return false}
+        if optional_field(reply,"usage").is_some() {return false}
+    }
+    let hang=if str_field(reply,"fault")=="hang" {30000u64} else {0u64}
+    if count>128 || delay+(13+count+2*tool_count)*chunk+hang>210000 { return false }
+    if optional_field(reply,"usage") is .Some(u) {
+        if !only(u,["prompt","completion"]) { return false }
+        for name in ["prompt","completion"] { if optional_field(u,name) is .Some(v) { if v.as_u64().is_none() || int_field(u,name)>10000000 { return false } } }
+    }
+    true
+}
+fn reply_plan(reply:std.json.DocNode)->ReplyPlan {
+    let tools=Vec.new<ToolPlan>()
+    if optional_field(reply,"tools") is .Some(items) {
+        for i in 0..items.len() {
+            if items.at(i) is .Some(t) { tools.push(ToolPlan {id:str_field(t,"id"),name:str_field(t,"name"),args:fragments(t,"args")}) }
+        }
+    }
+    let finish=str_field(reply,"finish")
+    if finish.is_empty() { finish=if tools.is_empty() {"stop"} else {"tool_calls"} }
+    let plan=ReplyPlan {eof:!str_field(reply,"fault").is_empty(),text:fragments(reply,"text"),reasoning:fragments(reply,"reasoning"),tools:move tools,finish:move finish,chunk_delay:int_field(reply,"chunkDelayMS")}
+    if optional_field(reply,"usage") is .Some(u) { plan.has_usage=true; plan.prompt=int_field(u,"prompt");plan.completion=int_field(u,"completion") }
+    plan
+}
+fn validate_scenario(doc: std.json.Doc) -> bool {
+    let n=doc.root()
+    if !only(n,["version","model","instance","steps","capabilities"]) { return false }
+    if optional_field(n,"capabilities") is .Some(c) {
+        if !only(c,["embeddings","embeddingDimensions","responses","streaming","tools","imageInput","chatCompletions","anthropic","decision"]) {return false}
+        for key in ["embeddings","responses","streaming","tools","chatCompletions","anthropic","decision"] {if optional_field(c,key) is .Some(v) {if v.as_bool().is_none(){return false}}}
+        if optional_field(c,"imageInput") is .Some(v) {if v.as_bool().is_none(){return false}}
+        if optional_field(c,"embeddingDimensions") is .Some(v) {if v.as_u64().is_none() || int_field(c,"embeddingDimensions")>1024 {return false}}
+    }
+    if optional_field(n,"instance") is .Some(instance) { if !valid_instance(instance) { return false } }
+    let model=str_field(n,"model")
+    if int_field(n,"version") != 1 || model.is_empty() || model.len()>128 { return false }
+    let .Some(steps)=optional_field(n,"steps") else { return false }
+    if !steps.is_array() || steps.len()==0 || steps.len()>1024 { return false }
+    let names=Set.new<str>()
+    for i in 0..steps.len() {
+        let .Some(step)=steps.at(i) else { return false }
+        if !only(step,["api","name","match","reply"]) { return false }
+        let name=str_field(step,"name")
+        if optional_field(step,"api") is .Some(api_value) { if !api_value.is_str() { return false } }
+        let api=str_field(step,"api")
+        if name.is_empty() || name.len()>128 || !names.insert(name) || (api!="" && api!="chat" && api!="anthropic" && api!="responses" && api!="decision") { return false }
+        if (api=="decision" && !decision_enabled(n)) || (api=="responses" && !capability(n,"responses")) || (api=="chat" && !capability(n,"chatCompletions")) || (api=="anthropic" && !capability(n,"anthropic")) {return false}
+        let .Some(pred)=optional_field(step,"match") else { return false }
+        if !pred.is_object() || pred.len()==0 { return false }
+        let fields=pred.fields()
+        while fields.next(pred) is .Some(field) {
+            let p=field.key_str()
+            if !valid_pointer(p) { return false }
+        }
+        let .Some(reply)=optional_field(step,"reply") else {
+            if api=="decision" { return false }
+            continue
+        }
+        if api=="decision" {if !valid_decision_reply(reply){return false}}
+        else if !valid_reply_plan(reply) {return false}
+        if !str_field(reply,"fault").is_empty() && !capability(n,"streaming") { return false }
+        if !capability(n,"tools") {if optional_field(reply,"tools") is .Some(t) {if t.len()!=0 {return false}}}
+    }
+    true
+}
+@derive(Copy)
+struct InputOptions { anth:bool, tools_enabled:bool = true, images_enabled:bool = true }
+fn supported_content(content:std.json.DocNode,opts:InputOptions,depth:u64=0u64)->bool {
+    if depth>16 {return false}
+    if content.is_str() || content.is_null() {return true}
+    if !content.is_array() {return false}
+    for i in 0..content.len() {
+        let .Some(part)=content.at(i) else {return false}
+        let kind=str_field(part,"type")
+        if kind=="text" || (opts.anth && (kind=="input_text"||kind=="output_text")) {
+            let .Some(value)=part.get("text") else {return false}
+            if !value.is_str() {return false}
+        } else if !opts.anth && kind=="image_url" {
+            if !opts.images_enabled || !opaque_chat_image(part){return false}
+        } else if opts.anth && kind=="image" {
+            if !opts.images_enabled || !opaque_anth_image(part){return false}
+        } else if opts.anth && kind=="tool_use" {
+            if !opts.tools_enabled {return false}
+            if str_field(part,"id").is_empty() || str_field(part,"name").is_empty() {return false}
+            let .Some(input)=part.get("input") else {return false}
+            if !input.is_object() {return false}
+        } else if opts.anth && kind=="tool_result" {
+            if !opts.tools_enabled {return false}
+            if str_field(part,"tool_use_id").is_empty() {return false}
+            if part.get("content") is .Some(value) {if !supported_content(value,opts,depth+1) {return false}}
+        } else if opts.anth && kind=="thinking" { }
+        else {return false}
+    }
+    true
+}
+fn supported_request(input:std.json.DocNode,messages:std.json.DocNode,opts:InputOptions)->bool {
+    if !tools_option_valid(input,opts.tools_enabled){return false}
+    for i in 0..messages.len() {
+        let .Some(msg)=messages.at(i) else {return false}
+        let role=str_field(msg,"role")
+        if opts.anth {if role!="user"&&role!="assistant" {return false}}
+        else {if role.is_empty(){return false}}
+        if !opts.anth && !opts.tools_enabled {if role=="tool" {return false}; if msg.get("tool_calls") is .Some(v) {if !v.is_null(){return false}}}
+        if msg.get("content") is .Some(content) {if !supported_content(content,opts){return false}; if opts.anth && content.is_null(){return false}}
+        else if opts.anth {return false}
+    }
+    if input.get("system") is .Some(system) {if !supported_content(system,opts){return false}}
+    true
+}
+fn matches_step(step: std.json.DocNode, req: std.json.DocNode, api: str, model: str) -> bool {
+    if str_field(req,"model")!=model { return false }
+    let allowed=str_field(step,"api")
+    if api=="decision" && allowed!="decision" {return false}
+    if allowed!="" && allowed!=api { return false }
+    if step.get("reply") is .Some(reply) {
+        if !str_field(reply,"fault").is_empty() {
+            let .Some(flag)=req.get("stream") else { return false }
+            if flag.as_bool()!=.Some(true) { return false }
+        }
+    }
+    let .Some(pred)=step.get("match") else { return false }
+    let fields=pred.fields()
+    while fields.next(pred) is .Some(field) {
+        if !pointer_matches(req,field.key_str(),field.value) { return false }
+    }
+    true
+}
+
+
+fn capability(root:std.json.DocNode,key:str)->bool {
+    if optional_field(root,"capabilities") is .Some(c) {if optional_field(c,key) is .Some(v) {return v.as_bool() ?? false}}
+    key!="decision"
+}
+fn tools_option_valid(req:std.json.DocNode,enabled:bool)->bool {
+    if req.get("tools") is .Some(t) {if !t.is_null(){if !t.is_array() || (!enabled && t.len()!=0){return false}}}
+    true
+}
+
+
+// Image fields are opaque fixture metadata; never open files, decode or fetch URLs.
+fn opaque_image_uri(s:str,allow_data:bool=true)->bool {
+    s.starts_with("http://") || s.starts_with("https://") || (allow_data && s.starts_with("data:image/"))
+}
+fn opaque_chat_image(part:std.json.DocNode)->bool {
+    let .Some(image)=part.get("image_url") else {return false}
+    image.is_object() && opaque_image_uri(str_field(image,"url"))
+}
+fn opaque_anth_image(part:std.json.DocNode)->bool {
+    let .Some(src)=part.get("source") else {return false}
+    if !src.is_object(){return false}
+    let kind=str_field(src,"type")
+    if kind=="base64" {return !str_field(src,"data").is_empty()}
+    if kind=="url" {return opaque_image_uri(str_field(src,"url"),false)}
+    false
+}

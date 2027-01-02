@@ -1,0 +1,42 @@
+namespace llm_fixture
+
+// Explicit synthetic label-only decision scenarios. No tool-choice questions,
+// instructions, model invocation or external provider traffic are supported.
+fn decision_enabled(root:std.json.DocNode)->bool {
+    capability(root,"decision")
+}
+fn valid_decision_reply(reply:std.json.DocNode)->bool {
+    if !only(reply,["decisionLabel","decisionTokens"]) {return false}
+    let label=str_field(reply,"decisionLabel")
+    if label.is_empty() || label.len()>64 {return false}
+    if reply.get("decisionTokens") is .Some(v) {if v.as_u64().is_none() || int_field(reply,"decisionTokens")>10000000 {return false}}
+    true
+}
+fn valid_decision_input(input:std.json.DocNode)->bool {
+    if !only(input,["model","state","questions"]) {return false}
+    let .Some(state)=input.get("state") else {return false}
+    if !state.is_str() {return false}
+    let .Some(questions)=input.get("questions") else {return false}
+    if !only(questions,["label"]) {return false}
+    let .Some(label)=questions.get("label") else {return false}
+    if !only(label,["type","criteria"]) || str_field(label,"type")!="choice" {return false}
+    let .Some(criteria)=label.get("criteria") else {return false}
+    if !criteria.is_object() || criteria.len()==0 || criteria.len()>16 {return false}
+    let fields=criteria.fields()
+    while fields.next(criteria) is .Some(field) {
+        let name=field.key_str()
+        if name.is_empty() || name.len()>64 || !field.value.is_null() {return false}
+    }
+    true
+}
+fn decision_choice_offered(reply:std.json.DocNode,input:std.json.DocNode)->bool {
+    let .Some(questions)=input.get("questions") else {return false}
+    let .Some(label)=questions.get("label") else {return false}
+    let .Some(criteria)=label.get("criteria") else {return false}
+    criteria.get(str_field(reply,"decisionLabel")).is_some()
+}
+fn decision_reply(reply:std.json.DocNode)->http.Response {
+    let label=str_field(reply,"decisionLabel")
+    let tokens=int_field(reply,"decisionTokens")
+    http.Response.text(200u16,"{\"answers\":{\"label\":{\"type\":\"choice\",\"choice\":${quoted(label)},\"confidence\":1.0}},\"usage\":{\"tokens\":${tokens}}}").with_content_type("application/json")
+}

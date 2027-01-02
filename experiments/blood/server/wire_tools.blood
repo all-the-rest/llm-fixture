@@ -1,0 +1,121 @@
+namespace llm_fixture
+
+fn chat_plan(model:str,id:u64,p:ReplyPlan,options:ChatOptions)->http.Response {
+    let usage="{\"prompt_tokens\":${p.prompt},\"completion_tokens\":${p.completion},\"total_tokens\":${p.prompt+p.completion}}"
+    let finish=quoted(p.finish)
+    if !options.stream {
+        let content=if p.text.is_empty()&&!p.tools.is_empty() {"null"} else {quoted(std.text.join(p.text,""))}
+        let extra: str=""
+        if !p.reasoning.is_empty() { extra.push(",\"reasoning_content\":${quoted(std.text.join(p.reasoning,""))}") }
+        if !p.tools.is_empty() {
+            let calls=Vec.new<str>()
+            for t in p.tools { calls.push("{\"id\":${quoted(t.id)},\"type\":\"function\",\"function\":{\"name\":${quoted(t.name)},\"arguments\":${quoted(std.text.join(t.args,""))}}}") }
+            extra.push(",\"tool_calls\":[${std.text.join(calls,",")}]")
+        }
+        let u=if p.has_usage {",\"usage\":${usage}"} else {""}
+        return http.Response.text(200u16,"{\"id\":\"chatcmpl-fixture-${id}\",\"object\":\"chat.completion\",\"created\":0,\"model\":${quoted(model)},\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":${content}${extra}},\"finish_reason\":${finish}}]${u}}").with_content_type("application/json")
+    }
+    let body:str=""
+    let include=options.include_usage
+    sse(mut body,chat_chunk(model,id,"{\"role\":\"assistant\",\"content\":\"\"}","null",include))
+    for r in p.reasoning { sse(mut body,chat_chunk(model,id,"{\"reasoning_content\":${quoted(r)}}","null",include)) }
+    for t in p.text { sse(mut body,chat_chunk(model,id,"{\"content\":${quoted(t)}}","null",include)) }
+    for i in 0..p.tools.len() {
+        let t=p.tools[i]
+        sse(mut body,chat_chunk(model,id,"{\"tool_calls\":[{\"index\":${i},\"id\":${quoted(t.id)},\"type\":\"function\",\"function\":{\"name\":${quoted(t.name)},\"arguments\":\"\"}}]}","null",include))
+        for part in t.args { sse(mut body,chat_chunk(model,id,"{\"tool_calls\":[{\"index\":${i},\"function\":{\"arguments\":${quoted(part)}}}]}","null",include)) }
+    }
+    if !p.eof {
+        sse(mut body,chat_chunk(model,id,"{}",finish,include))
+        if include && p.has_usage { sse(mut body,"{\"id\":\"chatcmpl-fixture-${id}\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":${quoted(model)},\"choices\":[],\"usage\":${usage}}") }
+        sse(mut body,"[DONE]")
+    }
+    http.Response.text(200u16,move body).with_header("X-Fixture-Immediate",if p.eof {"0"} else if include && p.has_usage {"2"} else {"1"}).with_content_type("text/event-stream").with_header("Cache-Control","no-cache").with_header("X-Accel-Buffering","no")
+}
+fn anth_stop(finish:str)->str {
+    if finish=="tool_calls" {return "tool_use"}
+    if finish=="length" {return "max_tokens"}
+    if finish=="content_filter" {return "refusal"}
+    "end_turn"
+}
+struct BlockSpec {
+    initial:str
+    fragments:Vec<str>
+    delta_type:str
+    key:str
+    signature:bool = false
+}
+fn anth_block(mut body:str,index:u64,spec:BlockSpec) {
+    anthropic_event(mut body,"content_block_start",",\"index\":${index},\"content_block\":${spec.initial}")
+    for f in spec.fragments { anthropic_event(mut body,"content_block_delta",",\"index\":${index},\"delta\":{\"type\":${quoted(spec.delta_type)},${quoted(spec.key)}:${quoted(f)}}") }
+    if spec.signature { anthropic_event(mut body,"content_block_delta",",\"index\":${index},\"delta\":{\"type\":\"signature_delta\",\"signature\":\"fixture\"}") }
+    anthropic_event(mut body,"content_block_stop",",\"index\":${index}")
+}
+fn anthropic_plan(model:str,id:u64,p:ReplyPlan,stream:bool)->http.Response {
+    let stop=quoted(anth_stop(p.finish))
+    let prefix="{\"id\":\"msg_fixture_${id}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":${quoted(model)}"
+    if !stream {
+        let blocks=Vec.new<str>()
+        if !p.reasoning.is_empty() { blocks.push("{\"type\":\"thinking\",\"thinking\":${quoted(std.text.join(p.reasoning,""))},\"signature\":\"fixture\"}") }
+        if !p.text.is_empty() { blocks.push("{\"type\":\"text\",\"text\":${quoted(std.text.join(p.text,""))}}") }
+        for t in p.tools { blocks.push("{\"type\":\"tool_use\",\"id\":${quoted(t.id)},\"name\":${quoted(t.name)},\"input\":${std.text.join(t.args,"")}}") }
+        return http.Response.text(200u16,"${prefix},\"content\":[${std.text.join(blocks,",")}],\"stop_reason\":${stop},\"stop_sequence\":null,\"usage\":{\"input_tokens\":${p.prompt},\"output_tokens\":${p.completion}}}").with_content_type("application/json")
+    }
+    let body:str=""
+    anthropic_event(mut body,"message_start",",\"message\":${prefix},\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":${p.prompt},\"output_tokens\":0}}")
+    let index=0u64
+    if !p.reasoning.is_empty() { anth_block(mut body,index,BlockSpec {initial:"{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}",fragments:p.reasoning.clone(),delta_type:"thinking_delta",key:"thinking",signature:true}); index+=1 }
+    if !p.text.is_empty() { anth_block(mut body,index,BlockSpec {initial:"{\"type\":\"text\",\"text\":\"\"}",fragments:p.text.clone(),delta_type:"text_delta",key:"text"}); index+=1 }
+    for t in p.tools { anth_block(mut body,index,BlockSpec {initial:"{\"type\":\"tool_use\",\"id\":${quoted(t.id)},\"name\":${quoted(t.name)},\"input\":{}}",fragments:t.args.clone(),delta_type:"input_json_delta",key:"partial_json"}); index+=1 }
+    if !p.eof {
+        anthropic_event(mut body,"message_delta",",\"delta\":{\"stop_reason\":${stop},\"stop_sequence\":null},\"usage\":{\"output_tokens\":${p.completion}}")
+        anthropic_event(mut body,"message_stop","")
+    }
+    http.Response.text(200u16,move body).with_content_type("text/event-stream").with_header("Cache-Control","no-cache").with_header("X-Accel-Buffering","no")
+}
+
+// Only message content participates in validation; top-level system is opaque.
+fn message_error(input:std.json.DocNode,messages:std.json.DocNode,opts:InputOptions)->str {
+    if !tools_option_valid(input,opts.tools_enabled) {
+        if opts.anth {return "invalid stream, messages or tools"}
+        if input.get("tools") is .Some(t) {if !t.is_array() {return "tools must be an array"}}
+        return "tools disabled"
+    }
+    for i in 0..messages.len() {
+        let .Some(msg)=messages.at(i) else {return "invalid message"}
+        let role=str_field(msg,"role")
+        if opts.anth {
+            if role!="user" && role!="assistant" {return "invalid message"}
+        } else {
+            if !msg.is_object() {return "invalid message object"}
+            if role.is_empty() {return "message role required"}
+            if !opts.tools_enabled {
+                if role=="tool" {return "tools disabled"}
+                if msg.get("tool_calls") is .Some(v) {if !v.is_null(){return "tools disabled"}}
+            }
+        }
+        if msg.get("content") is .Some(content) {
+            if opts.anth && content.is_null() {return "invalid content"}
+            if !supported_content(content,opts) {
+                if opts.anth {return if content.is_array() {"unsupported content part"} else {"invalid content"}}
+                if !content.is_array() {return "unsupported message content"}
+                for j in 0..content.len() {
+                    let .Some(part)=content.at(j) else {return "invalid content part"}
+                    if !part.is_object() {return "invalid content part"}
+                    let kind=str_field(part,"type")
+                    if kind=="text" {
+                        let .Some(t)=part.get("text") else {return "text part requires text"}
+                        if !t.is_str() {return "text part requires text"}
+                    } else if kind=="image_url" {
+                        if !opts.images_enabled {return "image input disabled"}
+                        let .Some(image)=part.get("image_url") else {return "image_url part requires object"}
+                        if !image.is_object() {return "image_url part requires object"}
+                        if str_field(image,"url").is_empty() {return "image_url requires URL"}
+                        if !opaque_chat_image(part) {return "unsupported image URL shape"}
+                    } else {return "unsupported content type"}
+                }
+            }
+        } else if opts.anth {return "invalid content"}
+    }
+    ""
+}

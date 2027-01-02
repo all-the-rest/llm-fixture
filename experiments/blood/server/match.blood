@@ -1,0 +1,47 @@
+namespace llm_fixture
+
+fn same(a: std.json.DocNode, b: std.json.DocNode) -> bool {
+    if a.kind() != b.kind() { return false }
+    if a.is_null() { return true }
+    if a.is_bool() { return a.as_bool() == b.as_bool() }
+    if a.is_str() { return a.as_str() == b.as_str() }
+    if a.is_number() { return a.raw_bytes() == b.raw_bytes() }
+    if a.len() != b.len() { return false }
+    if a.is_array() {
+        for i in 0..a.len() {
+            let .Some(x) = a.at(i) else { return false }
+            let .Some(y) = b.at(i) else { return false }
+            if !same(x,y) { return false }
+        }
+        return true
+    }
+    let fields = a.fields()
+    while fields.next(a) is .Some(field) {
+        let .Some(other) = b.get(field.key_str()) else { return false }
+        if !same(field.value, other) { return false }
+    }
+    true
+}
+fn pointer_walk(root: std.json.DocNode, tokens: Vec<str>, i: u64, want: std.json.DocNode) -> bool {
+    if i == tokens.len() { return same(root,want) }
+    let token = std.text.replace(std.text.replace(tokens[i], "~1", "/"), "~0", "~")
+    if root.is_object() {
+        let .Some(child) = root.get(token) else { return false }
+        return pointer_walk(child,tokens,i+1,want)
+    }
+    if root.is_array() {
+        let idx = std.num.parse_u64(token) catch { std.Malformed { .. } | std.Overflow { .. } => return false }
+        if "${idx}" != token { return false }
+        let .Some(child) = root.at(idx) else { return false }
+        return pointer_walk(child,tokens,i+1,want)
+    }
+    false
+}
+fn valid_pointer(path:str)->bool {
+    path.starts_with("/") && path.len()<=1024 &&
+        !std.text.replace(std.text.replace(path,"~0",""),"~1","").contains("~")
+}
+fn pointer_matches(root: std.json.DocNode, path: str, want: std.json.DocNode) -> bool {
+    if !valid_pointer(path) { return false }
+    pointer_walk(root,std.text.split(path,"/"),1,want)
+}

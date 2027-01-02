@@ -1,0 +1,54 @@
+namespace llm_fixture
+fn embedding_dim(root:std.json.DocNode)->u64 {
+    if root.get("capabilities") is .Some(c) {let d=int_field(c,"embeddingDimensions"); if d!=0 {return d}}
+    8u64
+}
+fn embedding_enabled(root:std.json.DocNode)->bool {
+    capability(root,"embeddings")
+}
+fn fixture_vector(input:str,dimension:u64)->Vec<f32> {
+    let digest=std.crypto.sha256(input)
+    let values=Vec.new<f32>()
+    for block in 0..((dimension+7)/8) {
+        let bytes=std.bytes.Bytes.new()
+        bytes.push_bytes(digest)
+        bytes.push_u32_be(block.to_u32())
+        let hashed=std.crypto.sha256(bytes.view_of())
+        for k in 0..8u64 {
+            if values.len()==dimension {break}
+            let bits=std.bytes.load_u32_be(hashed,k*4u64)
+            values.push((bits.to_f64()/2147483647.5f64-1.0f64).to_f32())
+        }
+    }
+    values
+}
+fn fixture_vector_base64(values:Vec<f32>)->str {
+    let bytes=std.bytes.Bytes.new()
+    for v in values {bytes.push_u32_le(v.to_bits())}
+    std.enc.base64_str(bytes.view_of(),.Standard)
+}
+fn embedding_reply(root:std.json.DocNode,input:std.json.DocNode,model:str)->http.Response {
+    if !embedding_enabled(root) {return failure(400u16,"api_disabled",false)}
+    if str_field(input,"model")!=model {return failure(400u16,"invalid_model",false)}
+    let format="float"
+    if input.get("encoding_format") is .Some(f) {if !f.is_null(){let .Some(v)=f.as_str() else {return failure(400u16,"unsupported_encoding",false)};format=v}}
+    if format!="float"&&format!="base64" {return failure(400u16,"unsupported_encoding",false)}
+    let dimension=embedding_dim(root)
+    if input.get("dimensions") is .Some(d) {
+        if !d.is_null() {let .Some(n)=d.as_u64() else {return failure(400u16,"invalid_dimensions",false)}; if n==0||n>dimension {return failure(400u16,"invalid_dimensions",false)};dimension=n}
+    }
+    let .Some(raw)=input.get("input") else {return failure(400u16,"invalid_input",false)}
+    let inputs=Vec.new<str>()
+    if raw.as_str() is .Some(s) {inputs.push(move s)}
+    else if raw.is_array() {
+        if raw.len()==0||raw.len()>64 {return failure(400u16,"batch_size",false)}
+        for i in 0..raw.len() {let .Some(item)=raw.at(i) else {return failure(400u16,"invalid_input",false)};let .Some(s)=item.as_str() else {return failure(400u16,"invalid_input",false)};inputs.push(move s)}
+    } else {return failure(400u16,"invalid_input",false)}
+    let data=Vec.new<str>()
+    for i in 0..inputs.len() {
+        let vec=fixture_vector(inputs[i],dimension)
+        let encoded=if format=="base64" {quoted(fixture_vector_base64(vec))} else {std.json.encode(vec)}
+        data.push("{\"object\":\"embedding\",\"index\":${i},\"embedding\":${encoded}}")
+    }
+    http.Response.text(200u16,"{\"object\":\"list\",\"model\":${quoted(model)},\"data\":[${std.text.join(data,",")}],\"usage\":{\"prompt_tokens\":0,\"total_tokens\":0}}").with_content_type("application/json")
+}

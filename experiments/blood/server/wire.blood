@@ -1,0 +1,42 @@
+namespace llm_fixture
+
+fn quoted(s: str) -> str { std.json.encode(s) }
+fn sse(mut body: str, data: str) { body.push("data: "); body.push(data); body.push("\n\n") }
+fn anthropic_event(mut body: str, kind: str, fields: str) {
+    body.push("event: "); body.push(kind); body.push("\n")
+    sse(mut body,"{\"type\":${quoted(kind)}${fields}}")
+}
+fn anthropic_error_type(status:u16)->str { if status==401u16 {"authentication_error"} else if status==403u16 {"permission_error"} else if status==404u16 {"not_found_error"} else if status==429u16 {"rate_limit_error"} else if status==529u16 {"overloaded_error"} else if status>=500u16 {"api_error"} else {"invalid_request_error"} }
+fn failure(status: u16, code: str, anthropic: bool, detail:str="") -> http.Response {
+    let message=if !detail.is_empty() {detail.clone()} else {match code {
+        "invalid_json" => "expected JSON object",
+        "invalid_stream" => "stream must be boolean",
+        "invalid_messages" => "expected nonempty messages array",
+        "stream_disabled" => "streaming disabled",
+        "unknown_previous_response" => "unknown or incomplete previous response",
+        "body_limit" => "unreadable or oversized request",
+        "capacity" => "fixture at capacity",
+        "invalid_model" => "unknown fixture model",
+        "unsupported_encoding" => "expected float or base64 encoding",
+        "invalid_dimensions" => "dimensions exceeds configured range",
+        "batch_size" => "batch must contain 1–64 strings",
+        _ => "invalid input"
+    }}
+    if anthropic { return http.Response.text(status,"{\"type\":\"error\",\"error\":{\"type\":${quoted(anthropic_error_type(status))},\"message\":${quoted(message)}}}").with_content_type("application/json") }
+    http.Response.text(status,"{\"error\":{\"type\":\"fixture_error\",\"code\":${quoted(code)},\"message\":${quoted(message)}}}").with_content_type("application/json")
+}
+fn chat_chunk(model: str, id: u64, delta: str, finish: str, include: bool) -> str {
+    let usage=if include { ",\"usage\":null" } else { "" }
+    "{\"id\":\"chatcmpl-fixture-${id}\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":${quoted(model)},\"choices\":[{\"index\":0,\"delta\":${delta},\"finish_reason\":${finish}}]${usage}}"
+}
+@derive(Copy)
+struct ChatOptions { stream:bool, include_usage:bool }
+
+
+fn scripted_error(status:u16,retry:u64,anth:bool)->http.Response {
+    let kind=anthropic_error_type(status)
+    let body=if anth {"{\"type\":\"error\",\"error\":{\"type\":${quoted(kind)},\"message\":\"scripted upstream error\"}}"} else {"{\"error\":{\"message\":\"scripted upstream error\",\"type\":\"fixture_error\",\"code\":\"synthetic_error\"}}"}
+    let r=http.Response.text(status,body).with_content_type("application/json")
+    if retry>0 {return r.with_header("Retry-After","${retry}")}
+    r
+}
